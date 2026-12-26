@@ -117,7 +117,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **M4. Identidad.** ID = SHA-256 de (ID del token, clave), 32 caracteres hexadecimales. La huella del contenido se
   calcula sobre título, mensaje y categoría ya leídos, no sobre los bytes del JSON.
 - **M5. Ventana de 24 horas.** Pasadas 24 horas desde la creación, la misma clave crea un mensaje nuevo; el anterior se
-  conserva en el historial con otro ID (`<id>-<fecha unix>`).
+  conserva en el historial con otro ID (`<id>-<fecha unix>`). Dos mensajes con el mismo ID cuyas fechas de creación
+  difieren 24 horas o más son mensajes distintos, aunque el contenido sea igual, también al llegar por `msg_put`: nunca
+  se fusionan sus estados.
 - **M6. Categoría.** Se usan los destinos habilitados de la ruta (token, categoría). Sin categoría, los de la ruta por
   defecto (categoría vacía). Una categoría sin ruta es 422; **no** cae a la ruta por defecto, para que el error se vea.
 - **M7. Repetición con la misma clave y contenido.** Se responde según el estado: terminado, 200 o 422; pendiente con
@@ -135,6 +137,10 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   afectados.
 - **M13. Capacidad.** 10 000 mensajes propios pendientes y 128 MB de contenido en memoria. Al superar cualquiera, 503.
   Las copias de otros nodos cuentan aparte, hasta 20 000 y 128 MB; llena, no se confirma la copia.
+- **M14. Memoria.** Un mensaje terminado conserva su contenido en memoria solo mientras falte escribirlo en disco o
+  falten confirmaciones de `msg_done`. Después queda un resumen (ID, huella, fechas, dueño, turno y estados) hasta
+  cumplir 24 horas desde su creación. El detalle, el historial y el reintento manual toman el contenido de SQLite. Un
+  resumen nunca se escribe encima del mensaje completo.
 
 ### 4.2 Envío
 
@@ -151,7 +157,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   asunto (sin título, `Notificación de <cliente>`) y mensaje como texto plano. El contenido nunca se interpreta como
   HTML, Markdown ni plantilla.
 - **E6. Correo con varios destinatarios.** Es un solo destino. Si algún destinatario tiene un error temporal, se
-  reintenta; si solo quedan errores definitivos, el destino queda fallido con el detalle.
+  reintenta; si solo quedan errores definitivos, el destino queda fallido con el detalle. En el mismo nodo, un
+  reintento no repite a los destinatarios que ya lo recibieron ni a los que tuvieron un error definitivo.
 - **E7. Destino borrado o deshabilitado con envíos pendientes.** Queda fallido, con el motivo.
 - **E8. Caducidad.** A las 24 horas de la creación (o del último reintento manual), lo pendiente queda fallido con
   motivo `caducado`.
@@ -163,14 +170,20 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **L1. Turno.** Cada mensaje lleva un número de turno que empieza en 0 y sube en 1 cada vez que cambia de dueño. Ante
   dos dueños, manda el turno mayor; en empate, el ID de nodo mayor. El que pierde pasa a tener una copia.
 - **L2. Copia.** `msg_put` va a todos los nodos habilitados a la vez. Se confirma cuando está en memoria, sin esperar
-  al disco. Si falla, se reintenta cada 5 segundos mientras el mensaje siga pendiente.
+  al disco. Si falla, se reintenta cada 5 segundos mientras el mensaje siga pendiente, también con los nodos que faltan
+  cuando otro ya confirmó. La garantía del 202 vale mientras al menos un nodo tenga la copia confirmada. Si el receptor
+  conoce un turno o un dueño que gana al recibido, responde `stale`, esté terminado o no; quien envió consulta
+  `msg_state` a ese nodo antes de seguir.
 - **L3. Misma clave, otro contenido.** Si el receptor ya tiene ese ID con otra huella, responde `conflict` y no cuenta
-  como copia. Si el cliente aún espera, recibe 409 y se cancelan los envíos que no empezaron.
+  como copia. Si el cliente aún espera, recibe 409 y se cancelan los envíos que no empezaron, que quedan fallidos con
+  el motivo. Un mensaje en conflicto no se reserva, no se releva y no envía `msg_done`: el del otro nodo es distinto.
 - **L4. Reserva.** El dueño envía cada 10 segundos la lista de ID y turnos que sigue enviando. El receptor contesta qué
-  ID no conoce (el dueño los vuelve a copiar) y cuáles tiene con un turno mayor (el dueño los cede).
+  ID no conoce (el dueño los vuelve a copiar) y cuáles tiene con un turno mayor (el dueño los cede). Si la reserva trae
+  un turno que gana al conocido, el receptor anota como dueño a quien la envía.
 - **L5. Relevo.** El orden es la lista de nodos habilitados, ordenada por ID y circular desde el dueño. El primero tras
   el dueño releva a los 30 segundos sin renovación; el siguiente, a los 60. Antes de relevar consulta `msg_state` a los
-  demás con un plazo de 2 segundos, por si ya se envió.
+  demás con un plazo de 2 segundos, por si ya se envió. Si contesta el propio dueño y lo sigue teniendo, cuenta como una
+  renovación.
 - **L6. Cesión.** Tras tres fallos temporales seguidos de un destino en el mismo dueño, este entrega el mensaje al
   siguiente nodo con `msg_put`, turno + 1 y el estado de cada destino. Espera a que no haya envíos en curso de ese
   mensaje. Si el siguiente no responde, prueba con el que sigue; si ninguno, continúa él.
@@ -178,14 +191,17 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   respeta la espera pendiente. Un `Retry-After` del canal se respeta siempre.
 - **L8. Contador de intentos.** Viaja con el mensaje: las esperas de E3 no se reinician al cambiar de dueño.
 - **L9. `msg_done`.** Se envía al terminar cada destino y se reintenta hasta 10 minutos a los nodos que no confirmen.
-  El dueño mantiene la reserva del mensaje mientras falte alguna confirmación en ese plazo.
+  El dueño mantiene la reserva del mensaje mientras falte alguna confirmación en ese plazo. A un nodo que no tiene
+  confirmada la copia se le envía, en vez de `msg_done`, un `msg_put` con el estado final: así todos conocen el
+  resultado y la clave de idempotencia.
 - **L10. Fusión de estados.** `sent` es final y gana siempre. Entre los demás manda el turno mayor; con el mismo turno,
   `failed` gana a `pending`.
 - **L11. Al arrancar.** Carga pendientes y claves de las últimas 24 horas desde SQLite y consulta `msg_state` a los
   demás con un plazo de 3 segundos. Lo que otro nodo ya terminó no se reenvía; lo que otro nodo posee con turno mayor
   queda como copia; el resto se envía.
 - **L12. Apagado ordenado.** Con SIGTERM: `/notify` responde 503, se esperan hasta 10 segundos los envíos en curso, se
-  ceden los pendientes al siguiente nodo que responda, se vacía la escritura a SQLite y se cierra.
+  ceden los pendientes al siguiente nodo que responda, se vacía la escritura a SQLite y se cierra. No empieza ningún
+  envío nuevo ni acepta copias. Todo el apagado cabe en 25 segundos, sea cual sea el número de pendientes.
 - **L13. Reintento manual.** Vuelve a poner en pendiente los destinos fallidos, con intentos en 0, turno + 1 y 24 horas
   nuevas. Se puede hacer desde cualquier nodo que tenga el mensaje.
 
