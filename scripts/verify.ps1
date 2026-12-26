@@ -27,74 +27,139 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $DistDir = Join-Path $RepoRoot 'dist'
 $LogsDir = Join-Path $DistDir 'verificacion'
 $ReportPath = Join-Path $DistDir 'verificacion.json'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 
-# Exigir árbol de Git limpio (docs/verificacion.md §5).
-$gitStatus = (& git -C $RepoRoot status --porcelain) 2>&1
-if ($LASTEXITCODE -ne 0) {
-  throw "No se pudo consultar git status: $gitStatus"
-}
-if (-not $PermitirSucio -and -not [string]::IsNullOrWhiteSpace(($gitStatus -join "`n"))) {
-  throw "El árbol de Git no está limpio. Haz commit o limpia los cambios antes de ejecutar verify.ps1."
-}
-
-$commit = (& git -C $RepoRoot rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) {
-  throw 'No se pudo obtener el commit actual (HEAD).'
-}
-
-function Invoke-LoggedStep {
+function Write-Report {
   param(
-    [Parameter(Mandatory)][string]$Name,
-    [Parameter(Mandatory)][string]$LogFile,
-    [Parameter(Mandatory)][scriptblock]$Action
+    [string]$Commit,
+    [string]$ImageId,
+    [bool]$Dirty,
+    [array]$Results
   )
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $status = 'ok'
-  $errorMsg = $null
-  try {
-    & $Action *>&1 | Tee-Object -FilePath $LogFile | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      $status = 'failed'
-      $errorMsg = "Código de salida: $LASTEXITCODE"
-    }
-  } catch {
-    $status = 'failed'
-    $errorMsg = $_.Exception.Message
-    $_ | Out-String | Add-Content -Path $LogFile -Encoding UTF8
+  $report = [ordered]@{
+    commit    = $Commit
+    image_id  = $(if ([string]::IsNullOrWhiteSpace($ImageId)) { $null } else { $ImageId })
+    dirty     = $Dirty
+    timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    steps     = $Results
   }
-  $sw.Stop()
+  $json = $report | ConvertTo-Json -Depth 5
+  [System.IO.File]::WriteAllText($ReportPath, ($json -replace "`r`n", "`n") + "`n", $Utf8NoBom)
+}
+
+function Write-SummaryAndExit {
+  param(
+    [string]$Commit,
+    [array]$Results
+  )
+  Write-Host ''
+  Write-Host "Resumen de verificación ($Commit):"
+  $hasFailure = $false
+  foreach ($r in $Results) {
+    $tag = switch ($r.status) {
+      'ok'      { 'OK' }
+      'failed'  { 'FALLO' }
+      default   { 'NO EJECUTADO' }
+    }
+    if ($r.status -ne 'ok') { $hasFailure = $true }
+    $detail = if ($r.error) { " - $($r.error)" } else { '' }
+    Write-Host ("  [{0}] {1} ({2}s){3}" -f $tag, $r.name, $r.duration_seconds, $detail)
+  }
+  Write-Host "Informe: $ReportPath"
+  if ($hasFailure) { exit 1 }
+  exit 0
+}
+
+function New-NotRunResult {
+  param([string]$Name, [string]$Reason)
   return [PSCustomObject]@{
     name             = $Name
-    status           = $status
-    duration_seconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
-    log              = $LogFile
-    error            = $errorMsg
+    status           = 'not_run'
+    duration_seconds = 0
+    log              = (Join-Path $LogsDir "$Name.log")
+    error            = $Reason
   }
+}
+
+# Exigir árbol de Git limpio (docs/verificacion.md §5).
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$global:LASTEXITCODE = 0
+$gitStatus = & git -C $RepoRoot status --porcelain 2>&1
+$gitStatusCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($gitStatusCode -ne 0) {
+  throw "No se pudo consultar git status: $($gitStatus -join "`n")"
+}
+$isDirty = -not [string]::IsNullOrWhiteSpace(($gitStatus -join "`n"))
+if (-not $PermitirSucio -and $isDirty) {
+  throw 'El árbol de Git no está limpio. Haz commit o limpia los cambios antes de ejecutar verify.ps1.'
+}
+
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$global:LASTEXITCODE = 0
+$commitRaw = & git -C $RepoRoot rev-parse HEAD 2>&1
+$commitCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+$commit = ($commitRaw -join "`n").Trim()
+if ($commitCode -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) {
+  throw 'No se pudo obtener el commit actual (HEAD).'
 }
 
 function Ensure-CacheVolume {
   param([string]$VolumeName)
-  $existing = (& docker volume ls -q --filter "name=^${VolumeName}$") 2>$null
-  if ([string]::IsNullOrWhiteSpace(($existing -join ''))) {
-    & docker volume create --label heraldmesh=true --label heraldmesh.cache=true $VolumeName | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      throw "No se pudo crear el volumen de caché $VolumeName"
-    }
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $global:LASTEXITCODE = 0
+  $existing = & docker volume ls -q --filter "name=^${VolumeName}$" 2>&1
+  $lsCode = $LASTEXITCODE
+  if ($lsCode -ne 0) {
+    $ErrorActionPreference = $prev
+    throw "No se pudo consultar volúmenes Docker para ${VolumeName}: $($existing -join "`n")"
   }
+  if ([string]::IsNullOrWhiteSpace(($existing -join ''))) {
+    $global:LASTEXITCODE = 0
+    $createOut = & docker volume create --label heraldmesh=true --label heraldmesh.cache=true $VolumeName 2>&1
+    $createCode = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    if ($createCode -ne 0) {
+      throw "No se pudo crear el volumen de caché ${VolumeName}: $($createOut -join "`n")"
+    }
+    return
+  }
+  $ErrorActionPreference = $prev
 }
 
 Write-Host "Iniciando verificación para commit $commit..."
-Ensure-CacheVolume -VolumeName $GoModVolume
-Ensure-CacheVolume -VolumeName $GoBuildVolume
+try {
+  Ensure-CacheVolume -VolumeName $GoModVolume
+  Ensure-CacheVolume -VolumeName $GoBuildVolume
+} catch {
+  $reason = $_.Exception.Message
+  $earlyResults = @(
+    (New-NotRunResult -Name 'go' -Reason $reason),
+    (New-NotRunResult -Name 'panel' -Reason $reason),
+    (New-NotRunResult -Name 'worker' -Reason $reason),
+    (New-NotRunResult -Name 'aceptacion' -Reason $reason)
+  )
+  Write-Report -Commit $commit -ImageId $null -Dirty $isDirty -Results $earlyResults
+  Write-SummaryAndExit -Commit $commit -Results $earlyResults
+}
 
 # Los tres primeros pasos corren en paralelo mediante Jobs de PowerShell 5.1.
 $goJob = Start-Job -Name 'go' -ArgumentList $RepoRoot, $GoRaceImage, $GoModVolume, $GoBuildVolume, (Join-Path $LogsDir 'go.log') -ScriptBlock {
   param($root, $image, $modVol, $buildVol, $logFile)
   $ErrorActionPreference = 'Continue'
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $script = @'
+  $status = 'ok'
+  $errMsg = $null
+  $lines = New-Object System.Collections.Generic.List[string]
+  try {
+    $script = @'
 set -e
 unformatted="$(gofmt -l .)"
 if [ -n "$unformatted" ]; then
@@ -104,51 +169,84 @@ if [ -n "$unformatted" ]; then
 fi
 go vet ./...
 go test -race ./...
-'@
-  $scriptUnix = $script -replace "`r`n", "`n"
-  $mountRoot = $root -replace '\\', '/'
-  & docker run --rm `
-    --label heraldmesh=true `
-    -v "${mountRoot}:/src:ro" `
-    -v "${modVol}:/go/pkg/mod" `
-    -v "${buildVol}:/root/.cache/go-build" `
-    -w /src `
-    -e CGO_ENABLED=1 `
-    $image `
-    sh -c $scriptUnix *> $logFile
-  $code = $LASTEXITCODE
-  $sw.Stop()
+'@ -replace "`r`n", "`n"
+    # Base64 evita que PowerShell 5.1 rompa comillas dobles y $ al invocar sh -c.
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($script))
+    $mountRoot = $root -replace '\\', '/'
+    $global:LASTEXITCODE = 0
+    $out = & docker run --rm `
+      --label heraldmesh=true `
+      -v "${mountRoot}:/src:ro" `
+      -v "${modVol}:/go/pkg/mod" `
+      -v "${buildVol}:/root/.cache/go-build" `
+      -w /src `
+      -e CGO_ENABLED=1 `
+      $image `
+      sh -c "echo $b64 | base64 -d | sh" 2>&1
+    $code = $LASTEXITCODE
+    foreach ($item in $out) { $lines.Add($item.ToString()) }
+    if ($code -ne 0) {
+      $status = 'failed'
+      $errMsg = "Código de salida: $code"
+    }
+  } catch {
+    $status = 'failed'
+    $errMsg = $_.Exception.Message
+    $lines.Add($errMsg)
+  } finally {
+    [System.IO.File]::WriteAllText($logFile, ($lines -join "`n") + "`n", $utf8)
+    $sw.Stop()
+  }
   [PSCustomObject]@{
     name             = 'go'
-    status           = $(if ($code -eq 0) { 'ok' } else { 'failed' })
+    status           = $status
     duration_seconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
     log              = $logFile
-    error            = $(if ($code -eq 0) { $null } else { "Código de salida: $code" })
+    error            = $errMsg
   }
 }
 
 $panelJob = Start-Job -Name 'panel' -ArgumentList $RepoRoot, (Join-Path $LogsDir 'panel.log') -ScriptBlock {
   param($root, $logFile)
   $ErrorActionPreference = 'Continue'
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $webDir = Join-Path $root 'web'
   $status = 'ok'
   $errMsg = $null
-  Push-Location $webDir
-  try {
-    & npm ci *> $logFile
-    if ($LASTEXITCODE -ne 0) { $status = 'failed'; $errMsg = "npm ci salió con $LASTEXITCODE" }
-    if ($status -eq 'ok') {
-      & npm test *>> $logFile
-      if ($LASTEXITCODE -ne 0) { $status = 'failed'; $errMsg = "npm test salió con $LASTEXITCODE" }
+  $lines = New-Object System.Collections.Generic.List[string]
+  if (-not (Test-Path (Join-Path $webDir 'package.json'))) {
+    $status = 'not_run'
+    $errMsg = 'No existe web/package.json.'
+    $lines.Add($errMsg)
+  } else {
+    Push-Location $webDir
+    try {
+      foreach ($cmd in @(
+        @{ Label = 'npm ci'; Args = @('ci') },
+        @{ Label = 'npm test'; Args = @('test') },
+        @{ Label = 'npm run build'; Args = @('run', 'build') }
+      )) {
+        $lines.Add("=== $($cmd.Label) ===")
+        $global:LASTEXITCODE = 0
+        $out = & npm @($cmd.Args) 2>&1
+        $code = $LASTEXITCODE
+        foreach ($item in $out) { $lines.Add($item.ToString()) }
+        if ($code -ne 0) {
+          $status = 'failed'
+          $errMsg = "$($cmd.Label) salió con $code"
+          break
+        }
+      }
+    } catch {
+      $status = 'failed'
+      $errMsg = $_.Exception.Message
+      $lines.Add($errMsg)
+    } finally {
+      Pop-Location
     }
-    if ($status -eq 'ok') {
-      & npm run build *>> $logFile
-      if ($LASTEXITCODE -ne 0) { $status = 'failed'; $errMsg = "npm run build salió con $LASTEXITCODE" }
-    }
-  } finally {
-    Pop-Location
   }
+  [System.IO.File]::WriteAllText($logFile, ($lines -join "`n") + "`n", $utf8)
   $sw.Stop()
   [PSCustomObject]@{
     name             = 'panel'
@@ -162,31 +260,47 @@ $panelJob = Start-Job -Name 'panel' -ArgumentList $RepoRoot, (Join-Path $LogsDir
 $workerJob = Start-Job -Name 'worker' -ArgumentList $RepoRoot, (Join-Path $LogsDir 'worker.log') -ScriptBlock {
   param($root, $logFile)
   $ErrorActionPreference = 'Continue'
+  $utf8 = New-Object System.Text.UTF8Encoding($false)
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $status = 'ok'
   $errMsg = $null
+  $lines = New-Object System.Collections.Generic.List[string]
   $workerDir = Join-Path $root 'deploy\worker'
   $runnerDir = Join-Path $root 'test\worker-runner'
 
-  "=== deploy/worker ===" | Set-Content -Path $logFile -Encoding UTF8
-  Push-Location $workerDir
-  try {
-    & node --test *>> $logFile
-    if ($LASTEXITCODE -ne 0) { $status = 'failed'; $errMsg = "deploy/worker node --test salió con $LASTEXITCODE" }
-  } finally {
-    Pop-Location
-  }
-
-  if ($status -eq 'ok' -and (Test-Path $runnerDir)) {
-    "`n=== test/worker-runner ===" | Add-Content -Path $logFile -Encoding UTF8
-    Push-Location $runnerDir
+  foreach ($target in @(
+    @{ Label = 'deploy/worker'; Dir = $workerDir },
+    @{ Label = 'test/worker-runner'; Dir = $runnerDir }
+  )) {
+    $lines.Add("=== $($target.Label) ===")
+    if (-not (Test-Path $target.Dir)) {
+      $status = 'failed'
+      $errMsg = "No existe el directorio $($target.Label)."
+      $lines.Add($errMsg)
+      break
+    }
+    Push-Location $target.Dir
     try {
-      & node --test *>> $logFile
-      if ($LASTEXITCODE -ne 0) { $status = 'failed'; $errMsg = "test/worker-runner node --test salió con $LASTEXITCODE" }
+      $global:LASTEXITCODE = 0
+      $out = & node --test 2>&1
+      $code = $LASTEXITCODE
+      foreach ($item in $out) { $lines.Add($item.ToString()) }
+      if ($code -ne 0) {
+        $status = 'failed'
+        $errMsg = "$($target.Label) node --test salió con $code"
+        break
+      }
+    } catch {
+      $status = 'failed'
+      $errMsg = $_.Exception.Message
+      $lines.Add($errMsg)
+      break
     } finally {
       Pop-Location
     }
   }
+
+  [System.IO.File]::WriteAllText($logFile, ($lines -join "`n") + "`n", $utf8)
   $sw.Stop()
   [PSCustomObject]@{
     name             = 'worker'
@@ -201,16 +315,10 @@ $parallelJobs = @($goJob, $panelJob, $workerJob)
 Wait-Job -Job $parallelJobs | Out-Null
 $results = @()
 foreach ($job in $parallelJobs) {
-  $res = Receive-Job -Job $job
+  $res = Receive-Job -Job $job -ErrorAction SilentlyContinue
   Remove-Job -Job $job -Force
   if ($null -eq $res) {
-    $results += [PSCustomObject]@{
-      name             = $job.Name
-      status           = 'not_run'
-      duration_seconds = 0
-      log              = (Join-Path $LogsDir "$($job.Name).log")
-      error            = 'El trabajo no devolvió resultado.'
-    }
+    $results += New-NotRunResult -Name $job.Name -Reason 'El trabajo no devolvió resultado.'
   } else {
     $results += $res
   }
@@ -219,75 +327,66 @@ foreach ($job in $parallelJobs) {
 # Aceptación corre después para no alterar tiempos por carga paralela.
 $imageId = $null
 $acceptanceLog = Join-Path $LogsDir 'aceptacion.log'
-$acceptanceResult = [PSCustomObject]@{
-  name             = 'aceptacion'
-  status           = 'not_run'
-  duration_seconds = 0
-  log              = $acceptanceLog
-  error            = $null
-}
+$acceptanceResult = New-NotRunResult -Name 'aceptacion' -Reason $null
+$accLines = New-Object System.Collections.Generic.List[string]
 
 $parallelFailed = @($results | Where-Object { $_.status -ne 'ok' }).Count -gt 0
 if (-not $parallelFailed) {
   $swAcc = [System.Diagnostics.Stopwatch]::StartNew()
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
   Push-Location $RepoRoot
   try {
-    "=== docker build heraldmesh:dev ===" | Set-Content -Path $acceptanceLog -Encoding UTF8
-    & docker build --build-arg VERSION=dev -t heraldmesh:dev . *>> $acceptanceLog
-    if ($LASTEXITCODE -ne 0) {
+    $accLines.Add('=== docker build heraldmesh:dev ===')
+    $global:LASTEXITCODE = 0
+    $buildOut = & docker build --build-arg VERSION=dev -t heraldmesh:dev . 2>&1
+    $buildCode = $LASTEXITCODE
+    foreach ($item in $buildOut) { $accLines.Add($item.ToString()) }
+    if ($buildCode -ne 0) {
       $acceptanceResult.status = 'failed'
-      $acceptanceResult.error = "docker build salió con $LASTEXITCODE"
+      $acceptanceResult.error = "docker build salió con $buildCode"
     } else {
-      $imageId = (& docker image inspect heraldmesh:dev --format '{{.Id}}').Trim()
-      "`n=== go run ./test/acceptance ===" | Add-Content -Path $acceptanceLog -Encoding UTF8
-      $accLogsDir = Join-Path $LogsDir 'acceptance-logs'
-      New-Item -ItemType Directory -Force -Path $accLogsDir | Out-Null
-      & go run ./test/acceptance -image heraldmesh:dev -logs $accLogsDir *>> $acceptanceLog
-      if ($LASTEXITCODE -ne 0) {
+      $global:LASTEXITCODE = 0
+      $inspectOut = & docker image inspect heraldmesh:dev --format '{{.Id}}' 2>&1
+      $inspectCode = $LASTEXITCODE
+      if ($inspectCode -ne 0 -or [string]::IsNullOrWhiteSpace(($inspectOut -join ''))) {
         $acceptanceResult.status = 'failed'
-        $acceptanceResult.error = "test/acceptance salió con $LASTEXITCODE"
+        $acceptanceResult.error = "No se pudo obtener el ID de heraldmesh:dev (salida $inspectCode)"
+        foreach ($item in $inspectOut) { $accLines.Add($item.ToString()) }
       } else {
-        $acceptanceResult.status = 'ok'
+        $imageId = ($inspectOut -join '').Trim()
+        $accLines.Add("`n=== go run ./test/acceptance ===")
+        $accLogsDir = Join-Path $LogsDir 'acceptance-logs'
+        New-Item -ItemType Directory -Force -Path $accLogsDir | Out-Null
+        $global:LASTEXITCODE = 0
+        $runOut = & go run ./test/acceptance -image heraldmesh:dev -logs $accLogsDir 2>&1
+        $runCode = $LASTEXITCODE
+        foreach ($item in $runOut) { $accLines.Add($item.ToString()) }
+        if ($runCode -ne 0) {
+          $acceptanceResult.status = 'failed'
+          $acceptanceResult.error = "test/acceptance salió con $runCode"
+        } else {
+          $acceptanceResult.status = 'ok'
+        }
       }
     }
+  } catch {
+    $acceptanceResult.status = 'failed'
+    $acceptanceResult.error = $_.Exception.Message
+    $accLines.Add($_.Exception.Message)
   } finally {
     Pop-Location
+    $ErrorActionPreference = $prevEap
+    [System.IO.File]::WriteAllText($acceptanceLog, ($accLines -join "`n") + "`n", $Utf8NoBom)
+    $swAcc.Stop()
+    $acceptanceResult.duration_seconds = [math]::Round($swAcc.Elapsed.TotalSeconds, 2)
   }
-  $swAcc.Stop()
-  $acceptanceResult.duration_seconds = [math]::Round($swAcc.Elapsed.TotalSeconds, 2)
 } else {
   $acceptanceResult.status = 'not_run'
   $acceptanceResult.error = 'Omitido por fallo previo en los pasos paralelos.'
+  [System.IO.File]::WriteAllText($acceptanceLog, $acceptanceResult.error + "`n", $Utf8NoBom)
 }
 $results += $acceptanceResult
 
-$report = [ordered]@{
-  commit    = $commit
-  image_id  = $imageId
-  timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-  steps     = $results
-}
-
-$json = $report | ConvertTo-Json -Depth 5
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($ReportPath, ($json -replace "`r`n", "`n") + "`n", $utf8NoBom)
-
-Write-Host ''
-Write-Host "Resumen de verificación ($commit):"
-$hasFailure = $false
-foreach ($r in $results) {
-  $tag = switch ($r.status) {
-    'ok'      { 'OK' }
-    'failed'  { 'FALLO' }
-    default   { 'NO EJECUTADO' }
-  }
-  if ($r.status -ne 'ok') { $hasFailure = $true }
-  $detail = if ($r.error) { " - $($r.error)" } else { '' }
-  Write-Host ("  [{0}] {1} ({2}s){3}" -f $tag, $r.name, $r.duration_seconds, $detail)
-}
-Write-Host "Informe: $ReportPath"
-
-if ($hasFailure) {
-  exit 1
-}
-exit 0
+Write-Report -Commit $commit -ImageId $imageId -Dirty $isDirty -Results $results
+Write-SummaryAndExit -Commit $commit -Results $results

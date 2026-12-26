@@ -212,3 +212,80 @@ test("si falta Authorization envía cadena vacía", async (t) => {
   assert.equal(res.status, 401);
   assert.equal(authHeader, "");
 });
+
+test("reintenta en el siguiente nodo ante 500, 502 y 504 y cancela el cuerpo", async (t) => {
+  for (const code of [500, 502, 504]) {
+    const seen = [];
+    let cancelled = false;
+    withStubs(t, async (url) => {
+      seen.push(url);
+      if (seen.length === 1) {
+        const stream = new ReadableStream({
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(stream, { status: code });
+      }
+      return new Response(JSON.stringify({ status: "sent" }), { status: 200 });
+    }, 0);
+
+    const res = await worker.fetch(makeRequest());
+    assert.equal(res.status, 200, `status ${code}`);
+    assert.equal(seen.length, 2, `reintento para ${code}`);
+    assert.equal(cancelled, true, `body cancelado para ${code}`);
+  }
+});
+
+test("401 cancela el cuerpo de la respuesta antes de probar el siguiente nodo", async (t) => {
+  let calls = 0;
+  let cancelled = false;
+  withStubs(t, async () => {
+    calls++;
+    if (calls === 1) {
+      const stream = new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, { status: 401 });
+    }
+    return new Response(JSON.stringify({ status: "sent" }), { status: 200 });
+  }, 0);
+
+  const res = await worker.fetch(makeRequest());
+  assert.equal(res.status, 200);
+  assert.equal(calls, 2);
+  assert.equal(cancelled, true);
+});
+
+test("devuelve sin reintentar otros códigos menores a 500 distintos de 401 (400 y 422)", async (t) => {
+  for (const code of [400, 422]) {
+    let calls = 0;
+    withStubs(t, async () => {
+      calls++;
+      return new Response(JSON.stringify({ error: "client_error" }), { status: code });
+    }, 0);
+
+    const res = await worker.fetch(makeRequest());
+    assert.equal(res.status, code);
+    assert.equal(calls, 1, `no debe reintentar para ${code}`);
+  }
+});
+
+test("envía método POST, Content-Type JSON y señal de timeout al nodo", async (t) => {
+  let captured = null;
+  withStubs(t, async (url, init) => {
+    captured = { url, init };
+    return new Response(JSON.stringify({ status: "sent" }), { status: 200 });
+  }, 0);
+
+  const res = await worker.fetch(makeRequest({
+    headers: { Authorization: "Bearer nt_sig", "Content-Type": "text/plain" },
+  }));
+  assert.equal(res.status, 200);
+  assert.equal(captured.init.method, "POST");
+  assert.equal(captured.init.headers["Content-Type"], "application/json");
+  assert.ok(captured.init.signal instanceof AbortSignal);
+  assert.equal(captured.init.signal.aborted, false);
+});

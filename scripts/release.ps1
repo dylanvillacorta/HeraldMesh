@@ -6,7 +6,7 @@
   Genera:
     - dist/heraldmesh-<Version>-linux-amd64.tar.gz (binario con permiso 0755)
     - dist/heraldmesh-<Version>-linux-arm64.tar.gz (binario con permiso 0755)
-    - dist/heraldmesh-<Version>-despliegue.zip (deploy/node, deploy/worker y docs/despliegue.md)
+    - dist/heraldmesh-<Version>-despliegue.zip (deploy/node, deploy/worker y docs/despliegue.md con rutas '/')
     - dist/SHA256SUMS
     - Imagen local ghcr.io/dylanvillacorta/heraldmesh:<Version> con linux/amd64 y linux/arm64
 #>
@@ -29,31 +29,60 @@ $DistDir = Join-Path $RepoRoot 'dist'
 $WebDir = Join-Path $RepoRoot 'web'
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
-$revision = (& git -C $RepoRoot rev-parse HEAD).Trim()
-if ($LASTEXITCODE -ne 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$global:LASTEXITCODE = 0
+$revRaw = & git -C $RepoRoot rev-parse HEAD 2>&1
+$revCode = $LASTEXITCODE
+$global:LASTEXITCODE = 0
+$dirtyOut = & git -C $RepoRoot status --porcelain 2>&1
+$ErrorActionPreference = $prevEap
+$revision = ($revRaw -join "`n").Trim()
+if ($revCode -ne 0 -or [string]::IsNullOrWhiteSpace($revision)) {
   throw 'No se pudo obtener el commit actual (HEAD).'
+}
+if (-not [string]::IsNullOrWhiteSpace(($dirtyOut -join "`n"))) {
+  Write-Warning 'El árbol de Git tiene cambios sin confirmar; los artefactos podrían no coincidir con HEAD.'
 }
 $created = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
+$expectedFiles = @(
+  "heraldmesh-$Version-linux-amd64.tar.gz",
+  "heraldmesh-$Version-linux-arm64.tar.gz",
+  "heraldmesh-$Version-despliegue.zip"
+)
+foreach ($ef in $expectedFiles) {
+  $efPath = Join-Path $DistDir $ef
+  if (Test-Path $efPath) { Remove-Item -Force $efPath }
+}
+$shaPath = Join-Path $DistDir 'SHA256SUMS'
+if (Test-Path $shaPath) { Remove-Item -Force $shaPath }
+
 Write-Host "Construyendo panel (web/) para $Version..."
 Push-Location $WebDir
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 try {
+  $global:LASTEXITCODE = 0
   & npm ci
-  if ($LASTEXITCODE -ne 0) { throw 'npm ci falló en web/.' }
+  if ($LASTEXITCODE -ne 0) { throw "npm ci falló en web/ (código $LASTEXITCODE)." }
+  $global:LASTEXITCODE = 0
   & npm run build
-  if ($LASTEXITCODE -ne 0) { throw 'npm run build falló en web/.' }
+  if ($LASTEXITCODE -ne 0) { throw "npm run build falló en web/ (código $LASTEXITCODE)." }
 } finally {
+  $ErrorActionPreference = $prevEap
   Pop-Location
 }
 
-Write-Host "Lanzando en paralelo: imagen multiarquitectura, binarios tar.gz y paquete de despliegue..."
+Write-Host 'Lanzando en paralelo: imagen multiarquitectura, binarios tar.gz y paquete de despliegue...'
 
 # Trabajo 1: Imagen multiarquitectura cargada en el Docker local.
 $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version, $created, $revision -ScriptBlock {
   param($root, $tag, $ver, $createdAt, $rev)
-  $ErrorActionPreference = 'Stop'
+  $ErrorActionPreference = 'Continue'
   Push-Location $root
   try {
+    $global:LASTEXITCODE = 0
     $out = & docker buildx build `
       --platform linux/amd64,linux/arm64 `
       --build-arg "VERSION=$ver" `
@@ -62,8 +91,9 @@ $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version
       -t $tag `
       --load `
       . 2>&1
-    if ($LASTEXITCODE -ne 0) {
-      throw "docker buildx build falló:`n$($out -join "`n")"
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+      throw "docker buildx build falló (código $code):`n$($out -join "`n")"
     }
   } finally {
     Pop-Location
@@ -74,14 +104,26 @@ $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version
 # Trabajo 2: Binarios linux/amd64 y linux/arm64 en .tar.gz con permiso 0755.
 $binsJob = Start-Job -Name 'binaries' -ArgumentList $RepoRoot, $DistDir, $Version, $GoAlpineImage -ScriptBlock {
   param($root, $dist, $ver, $goImg)
-  $ErrorActionPreference = 'Stop'
+  $ErrorActionPreference = 'Continue'
   $mountRoot = $root -replace '\\', '/'
   $mountDist = $dist -replace '\\', '/'
   $modVol = 'heraldmesh-verify-gomod'
   $buildVol = 'heraldmesh-verify-gobuild'
 
-  & docker volume create --label heraldmesh=true --label heraldmesh.cache=true $modVol | Out-Null
-  & docker volume create --label heraldmesh=true --label heraldmesh.cache=true $buildVol | Out-Null
+  foreach ($vol in @($modVol, $buildVol)) {
+    $global:LASTEXITCODE = 0
+    $existing = & docker volume ls -q --filter "name=^${vol}$" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "No se pudo consultar volúmenes Docker: $($existing -join "`n")"
+    }
+    if ([string]::IsNullOrWhiteSpace(($existing -join ''))) {
+      $global:LASTEXITCODE = 0
+      $cout = & docker volume create --label heraldmesh=true --label heraldmesh.cache=true $vol 2>&1
+      if ($LASTEXITCODE -ne 0) {
+        throw "No se pudo crear el volumen ${vol}: $($cout -join "`n")"
+      }
+    }
+  }
 
   $sh = @"
 set -e
@@ -94,8 +136,10 @@ for ARCH in amd64 arm64; do
   tar -C "`$OUT" -czf "/dist/heraldmesh-$ver-linux-`$ARCH.tar.gz" heraldmesh
   rm -rf "`$OUT"
 done
-"@
-  $shUnix = $sh -replace "`r`n", "`n"
+"@ -replace "`r`n", "`n"
+  # Base64 evita que PowerShell 5.1 rompa comillas dobles y $ al invocar sh -c.
+  $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($sh))
+  $global:LASTEXITCODE = 0
   $out = & docker run --rm `
     --label heraldmesh=true `
     -v "${mountRoot}:/src:ro" `
@@ -104,17 +148,21 @@ done
     -v "${buildVol}:/root/.cache/go-build" `
     -w /src `
     $goImg `
-    sh -c $shUnix 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "Error al compilar binarios tar.gz:`n$($out -join "`n")"
+    sh -c "echo $b64 | base64 -d | sh" 2>&1
+  $code = $LASTEXITCODE
+  if ($code -ne 0) {
+    throw "Error al compilar binarios tar.gz (código $code):`n$($out -join "`n")"
   }
   return "Binarios generados: heraldmesh-$ver-linux-amd64.tar.gz, heraldmesh-$ver-linux-arm64.tar.gz"
 }
 
-# Trabajo 3: Paquete de despliegue .zip con deploy/node, deploy/worker y docs/despliegue.md.
+# Trabajo 3: Paquete de despliegue .zip con rutas POSIX ('/') para extracción limpia en Linux.
 $zipJob = Start-Job -Name 'deploy-zip' -ArgumentList $RepoRoot, $DistDir, $Version -ScriptBlock {
   param($root, $dist, $ver)
   $ErrorActionPreference = 'Stop'
+  Add-Type -AssemblyName System.IO.Compression
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+
   $zipName = "heraldmesh-$ver-despliegue.zip"
   $zipPath = Join-Path $dist $zipName
   if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
@@ -135,7 +183,30 @@ $zipJob = Start-Job -Name 'deploy-zip' -ArgumentList $RepoRoot, $DistDir, $Versi
     }
     Copy-Item -Force (Join-Path $root 'docs\despliegue.md') (Join-Path $docsDst 'despliegue.md')
 
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+    $fs = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::CreateNew)
+    try {
+      $archive = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+      try {
+        $stagePrefix = $stage.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $files = Get-ChildItem -Path $stage -Recurse -File | Sort-Object FullName
+        foreach ($file in $files) {
+          $rel = $file.FullName.Substring($stagePrefix.Length) -replace '\\', '/'
+          $entry = $archive.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+          $inStream = [System.IO.File]::OpenRead($file.FullName)
+          $outStream = $entry.Open()
+          try {
+            $inStream.CopyTo($outStream)
+          } finally {
+            $outStream.Dispose()
+            $inStream.Dispose()
+          }
+        }
+      } finally {
+        $archive.Dispose()
+      }
+    } finally {
+      $fs.Dispose()
+    }
   } finally {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
   }
@@ -161,14 +232,46 @@ if ($jobErrors.Count -gt 0) {
   throw ("Fallaron tareas de release:`n" + ($jobErrors -join "`n"))
 }
 
+# Verificar que la imagen multiarquitectura realmente tenga binarios de ambas arquitecturas.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$expectedMachines = @{
+  'linux/amd64' = 62
+  'linux/arm64' = 183
+}
+foreach ($plat in @('linux/amd64', 'linux/arm64')) {
+  $cid = $null
+  $tmpBin = Join-Path ([System.IO.Path]::GetTempPath()) ("hm-bin-" + [System.Guid]::NewGuid().ToString('N'))
+  try {
+    $global:LASTEXITCODE = 0
+    $cidRaw = & docker create --label heraldmesh=true --platform $plat $ImageTag version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "No se pudo inspeccionar $ImageTag ($plat): $($cidRaw -join "`n")"
+    }
+    $cid = ($cidRaw -join '').Trim()
+    $global:LASTEXITCODE = 0
+    $cpOut = & docker cp "${cid}:/heraldmesh" $tmpBin 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "No se pudo extraer /heraldmesh de $ImageTag ($plat): $($cpOut -join "`n")"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($tmpBin)
+    if ($bytes.Length -lt 20 -or $bytes[0] -ne 0x7F -or $bytes[1] -ne 0x45 -or $bytes[2] -ne 0x4C -or $bytes[3] -ne 0x46) {
+      throw "El binario /heraldmesh de $ImageTag ($plat) no es un ELF válido."
+    }
+    $machine = [BitConverter]::ToUInt16($bytes, 18)
+    if ($machine -ne $expectedMachines[$plat]) {
+      throw "Arquitectura ELF incorrecta en $ImageTag ($plat): e_machine=$machine, esperada=$($expectedMachines[$plat])."
+    }
+  } finally {
+    if ($cid) { & docker rm $cid 2>$null | Out-Null }
+    if (Test-Path $tmpBin) { Remove-Item -Force $tmpBin }
+  }
+}
+$ErrorActionPreference = $prevEap
+
 # Generar dist/SHA256SUMS.
-$artifacts = @(
-  "heraldmesh-$Version-linux-amd64.tar.gz",
-  "heraldmesh-$Version-linux-arm64.tar.gz",
-  "heraldmesh-$Version-despliegue.zip"
-)
 $sumLines = @()
-foreach ($name in $artifacts) {
+foreach ($name in $expectedFiles) {
   $filePath = Join-Path $DistDir $name
   if (-not (Test-Path $filePath)) {
     throw "Falta el artefacto esperado: $filePath"
@@ -176,14 +279,13 @@ foreach ($name in $artifacts) {
   $hash = (Get-FileHash -Path $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
   $sumLines += "$hash  $name"
 }
-$shaPath = Join-Path $DistDir 'SHA256SUMS'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($shaPath, ($sumLines -join "`n") + "`n", $utf8NoBom)
 
 Write-Host ''
 Write-Host "Release $Version construido en ${DistDir}:"
-foreach ($name in $artifacts) {
+foreach ($name in $expectedFiles) {
   Write-Host "  - $name"
 }
-Write-Host "  - SHA256SUMS"
+Write-Host '  - SHA256SUMS'
 Write-Host "  - Imagen local: $ImageTag (linux/amd64, linux/arm64)"

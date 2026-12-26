@@ -112,14 +112,15 @@ Copia dentro:
 - `~/heraldmesh/cloudflared/config.yml` (desde `deploy/node/cloudflared/config.yml`).
 - `~/heraldmesh/cloudflared/credentials.json` (el archivo `<UUID>.json` del Tunnel de **ese** nodo).
 
-Ajusta los permisos del archivo de credenciales para que el usuario sin privilegios del contenedor pueda leerlo sin exponerlo al resto:
+Ajusta los permisos del archivo de credenciales para que `cloudflared` (que corre con el usuario `65532:65532`) pueda leerlo sin exponerlo al resto de usuarios locales:
 
 ```bash
 chmod 644 ~/heraldmesh/cloudflared/config.yml
-chmod 600 ~/heraldmesh/cloudflared/credentials.json
+sudo chown 65532:65532 ~/heraldmesh/cloudflared/credentials.json
+sudo chmod 600 ~/heraldmesh/cloudflared/credentials.json
 ```
 
-*(Si `cloudflared` se queja de permisos al leer `credentials.json` dentro del contenedor, usa `chmod 644` o `chown 65532:65532` según el UID del contenedor en tu servidor).*
+*(Si no tienes `sudo` o no deseas cambiar el dueño, usa `chmod 644 ~/heraldmesh/cloudflared/credentials.json`, sabiendo que cualquier usuario local del servidor podría leer ese archivo).*
 
 En `~/heraldmesh/cloudflared/config.yml`, reemplaza `ID_DEL_TUNNEL_N1` y `n1.tudominio.com` por los de ese nodo (`n1`, `n2` o `n3`):
 
@@ -142,12 +143,15 @@ docker run --rm -v "$PWD/cloudflared:/etc/cloudflared:ro" \
   cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4 \
   tunnel --config /etc/cloudflared/config.yml ingress validate
 
-docker run --rm -v "$PWD/cloudflared:/etc/cloudflared:ro" \
-  cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4 \
-  tunnel --config /etc/cloudflared/config.yml ingress rule https://n1.tudominio.com/notify
+for ruta in /notify /sync /health / /api /api/setup; do
+  echo "=== $ruta ==="
+  docker run --rm -v "$PWD/cloudflared:/etc/cloudflared:ro" \
+    cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4 \
+    tunnel --config /etc/cloudflared/config.yml ingress rule "https://n1.tudominio.com$ruta"
+done
 ```
 
-Debe coincidir con `http://heraldmesh:8080` para `/notify`, `/sync` y `/health`, y con `http_status:404` para `/`, `/api` y `/api/setup`.
+Debe mostrar `Matched rule #0` (`http://heraldmesh:8080`) para `/notify`, `/sync` y `/health`, y `Matched rule #1` (`http_status:404`) para `/`, `/api` y `/api/setup`.
 
 ### Nota sobre `compose.yaml`
 
@@ -344,7 +348,7 @@ docker compose stop heraldmesh
 docker run --rm \
   -v heraldmesh_data:/data \
   -v "$PWD/backups:/backup:ro" \
-  alpine:latest sh -c "rm -rf /data/* && tar xzf /backup/ARCHIVO_DE_COPIA.tar.gz -C /data && chown -R 65532:65532 /data"
+  alpine:latest sh -c "find /data -mindepth 1 -delete && tar xzf /backup/ARCHIVO_DE_COPIA.tar.gz -C /data && chown -R 65532:65532 /data && if [ -f /data/cluster.key ]; then chmod 600 /data/cluster.key; fi"
 docker compose start heraldmesh
 ```
 
@@ -375,8 +379,9 @@ Gracias a `stop_grace_period: 30s`, el nodo saliente cede sus pendientes al sigu
 
 1. En el panel de un nodo que **permanece**, ve a **Clúster** y pulsa **Quitar** en el nodo que vas a retirar.
    - Esto rota la clave del clúster (nueva época) y la reparte al resto de nodos.
-2. Actualiza `NODES` en `deploy/worker/src/index.js` para quitar la URL del nodo retirado y vuelve a publicar el Worker:
+2. En tu equipo local, actualiza `NODES` en `deploy/worker/src/index.js` para quitar la URL del nodo retirado y vuelve a publicar el Worker:
    ```bash
+   cd deploy/worker
    npx --yes wrangler@4.176.0 deploy
    ```
 3. En el servidor retirado, detén y elimina los contenedores:
