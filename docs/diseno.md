@@ -58,9 +58,11 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **C8. Identidad del nodo.** Cada nodo genera un par X25519. La pública va en `nodes`; la privada, en `local`,
   cifrada con la clave de almacenamiento.
 - **C9. Reloj.** En cada respuesta de otro nodo, incluidos los 404, se compara la cabecera `Date` con la hora propia.
+  Si la respuesta trae un sobre válido, se usa la hora del sobre, porque Cloudflare pone su propia `Date`.
   Un desvío mayor de 30 segundos produce un aviso en el panel; mayor de 60, un aviso grave.
 - **C10. Límite de `/sync`.** Cuerpo de hasta 16 MB. Plazo de 10 segundos por petición saliente, salvo que se indique
-  otro.
+  otro. Un cuerpo de más de 1 MB, o sin longitud declarada, espera turno: como mucho 4 a la vez, para que nadie agote la
+  memoria sin tener la clave. El cliente no sigue redirecciones.
 
 ## 3. Unión y retiro de nodos
 
@@ -70,6 +72,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   nombre sin puntos (red de Docker). Sin usuario, ruta, consulta ni fragmento.
 - **N3. Código.** Prefijo `hm1_` y, en base64url, la dirección del nodo que invita, el nombre asignado y un secreto de
   32 bytes. Solo se guarda el hash del secreto. Una invitación nueva para el mismo nombre anula la anterior.
+  El secreto vive solo en la memoria del nodo que invita: si se reinicia, sus invitaciones sin usar se borran y el panel
+  no las muestra.
 - **N4. `join`.** Va cifrado con una clave derivada del secreto, así que quien no tenga el código no lee ni la
   petición ni la respuesta. El nodo que invita marca el código como usado **antes** de responder. Si no puede
   guardarlo en disco, rechaza la unión.
@@ -89,12 +93,19 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **N11. Reparto.** Se reintenta cada 5 segundos durante 2 minutos. El nodo que no lo reciba queda marcado como «debe
   volver a unirse».
 - **N12. Aceptación.** `key_rotate` es la única operación que se acepta con la clave anterior. Se adopta si su par
-  (época, nodo que rota) es mayor que el actual.
+  (época, nodo que rota) es mayor que el actual. El nodo que rota debe ser el emisor del sobre. Cada nodo ejecuta una
+  sola rotación o adopción a la vez.
 - **N13. Rotaciones simultáneas.** Gana el par (época, nodo) mayor. El nodo que pierde adopta la clave ganadora y, si
-  el nodo que él retiró sigue recibiendo la clave ganadora, vuelve a rotar con época + 1.
+  el nodo que él retiró sigue recibiendo la clave ganadora, vuelve a rotar con época + 1. Si otro nodo contesta con un
+  par mayor, no ha confirmado esa clave: conoce una ganadora que está por llegar. Un nodo readmitido después de
+  terminada la rotación no se vuelve a quitar. Si un nodo rota otra vez antes de terminar el reparto, a cada pendiente
+  le envía la clave nueva en un sobre con la última clave que ese nodo tiene.
 - **N14. Recifrado.** Al adoptar una clave, el nodo escribe primero `cluster.key` con la actual y la anterior, y después
   vuelve a cifrar secretos, mensajes y clave privada en una transacción. Si se corta a la mitad, al arrancar lee con
-  cualquiera de las dos y termina el trabajo.
+  cualquiera de las dos y termina el trabajo. La clave anterior se conserva 3 minutos desde la adopción, también tras un
+  reinicio, y solo se borra si ya no queda nada cifrado con ella. Si no se puede escribir `cluster.key`, quien inicia la
+  rotación la cancela sin cambiar nada, y quien la recibe la adopta en memoria, avisa y reintenta la escritura cada 5
+  segundos. Si falla el recifrado, la rotación sigue y el recifrado se reintenta.
 - **N15. Nodo retirado.** Al enterarse de su retiro, deja de aceptar `/notify` (503) y lo muestra en el panel. Sigue
   enviando los mensajes que ya tenía.
 - **N16. Nodo deshabilitado.** Sigue sincronizando configuración, pero no recibe copias, no releva y responde 503 en
@@ -222,6 +233,10 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   `/sync` no aceptan nada (503 y 404) y el panel muestra el asistente.
 - **S7. Datos incoherentes.** Si existe la base configurada pero falta `cluster.key`, o ninguna clave abre los
   secretos, el nodo no arranca y explica cómo restaurar la copia de la clave.
+- **S8. Asistente interrumpido.** Crear o unirse queda hecho del todo o no queda hecho. Tras un fallo o un corte en
+  cualquier paso, el nodo sigue sin configurar y se puede repetir. La base se prepara con un nombre temporal y se
+  renombra al final; un `cluster.key` sin base cuenta como nodo sin configurar y, antes de crear otro, se guarda una
+  copia con la fecha en el nombre.
 
 ## 6. Panel y API privada
 
