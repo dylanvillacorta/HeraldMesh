@@ -35,7 +35,16 @@ func fakeDocker(args []string) int {
 		return 3
 	}
 	if fail := os.Getenv("FAKE_DOCKER_FAIL"); fail != "" && strings.HasPrefix(line, fail) {
+		_, _ = os.Stderr.WriteString(os.Getenv("FAKE_DOCKER_STDERR") + "\n")
 		return 1
+	}
+	if rest, ok := strings.CutPrefix(line, "port "); ok && rest != "" {
+		_, _ = os.Stdout.WriteString("127.0.0.1:12345\n")
+	}
+	if name, ok := strings.CutPrefix(line, "logs "); ok {
+		// Una parte por cada salida: deben guardarse las dos.
+		_, _ = os.Stdout.WriteString("stdout de " + name + "\n")
+		_, _ = os.Stderr.WriteString("stderr de " + name + " " + os.Getenv("FAKE_DOCKER_SECRET") + "\n")
 	}
 	for prefix, id := range map[string]string{"ps -aq": "c-resto", "network ls -q": "n-resto", "volume ls -q": "v-resto", "images -q": "i-resto"} {
 		if strings.HasPrefix(line, prefix) {
