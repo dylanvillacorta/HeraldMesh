@@ -181,6 +181,10 @@ func TestRemoveAndRejoinNode(t *testing.T) {
 	for _, bad := range []any{nil, "", "hm1_x", n1.invite("n5")} {
 		n2.do("POST", "/api/cluster/rejoin", object{"invite": bad}).wantError(http.StatusUnprocessableEntity, "invalid_invite", "invite")
 	}
+	// Un código bien copiado, pero de otro nodo: decir que se copió mal no ayudaría.
+	if res := rejoin(n1.invite("n5")); !strings.Contains(string(res.body), "n5") || strings.Contains(string(res.body), "Cópialo entero") {
+		t.Errorf("el error no explica que el código es de otro nodo: %s", res.body)
+	}
 	stale := n1.invite("n2")
 	code := n1.invite("n2")
 	n2.addSecrets(stale, code)

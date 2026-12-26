@@ -118,8 +118,14 @@ func (s *server) rejoinCluster(w http.ResponseWriter, req *request) error {
 	if err := readJSON(w, req.Request, &body); err != nil {
 		return err
 	}
+	invite := strings.TrimSpace(body.Invite)
+	if payload, _, err := cluster.DecodeInviteCode(invite); err == nil && payload.NodeID != req.rt.NodeID {
+		// El código está bien copiado: pedir que se copie otra vez no resolvería nada.
+		return &apiError{status: http.StatusUnprocessableEntity, code: "invalid_invite", field: "invite",
+			message: "Ese código es para el nodo " + payload.NodeID + " y este es " + req.rt.NodeID + ". Genera una invitación con el nombre de este nodo y la readmisión marcada."}
+	}
 	// La invitación vale una vez: cerrar el navegador no debe dejarla a medias.
-	res, err := req.rt.Cluster.Rejoin(context.WithoutCancel(req.Context()), strings.TrimSpace(body.Invite))
+	res, err := req.rt.Cluster.Rejoin(context.WithoutCancel(req.Context()), invite)
 	if err != nil {
 		return joinFailure(err)
 	}
