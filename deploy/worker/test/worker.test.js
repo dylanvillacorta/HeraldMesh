@@ -289,3 +289,14 @@ test("envía método POST, Content-Type JSON y señal de timeout al nodo", async
   assert.ok(captured.init.signal instanceof AbortSignal);
   assert.equal(captured.init.signal.aborted, false);
 });
+
+test("la observabilidad está activada sin registrar cabeceras", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const text = await readFile(new URL("../wrangler.jsonc", import.meta.url), "utf8");
+  const config = JSON.parse(text.replace(/^\s*\/\/.*$/gm, ""));
+  assert.equal(config.observability.enabled, true);
+  assert.equal(config.observability.logs.invocation_logs, false);
+  assert.equal(config.workers_dev, false);
+  assert.equal(config.preview_urls, false);
+  assert.equal(config.routes[0].custom_domain, true);
+});

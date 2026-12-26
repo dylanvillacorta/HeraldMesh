@@ -327,7 +327,7 @@ cd deploy/worker
    - 2 nodos: `const NODES = ["https://n1.tudominio.com", "https://n2.tudominio.com"];`
    - 3 nodos: `const NODES = ["https://n1.tudominio.com", "https://n2.tudominio.com", "https://n3.tudominio.com"];`
 
-2. **Edita `wrangler.jsonc`** y cambia `notifier.tudominio.com` por tu dominio real. El archivo ya desactiva `workers.dev` y `preview_urls` y habilita observabilidad de invocaciones (el Worker no imprime cabeceras ni cuerpos).
+2. **Edita `wrangler.jsonc`** y cambia `notifier.tudominio.com` por tu dominio real. El archivo ya desactiva `workers.dev` y `preview_urls` y activa la observabilidad sin registros de invocación, porque estos guardan las cabeceras de cada petición.
 
 3. **Inicia sesión y publica** usando una versión fija de `wrangler` (publicada hace al menos 7 días; `4.176.0` se publicó el 2026-12-17):
 
