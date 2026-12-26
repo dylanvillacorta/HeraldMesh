@@ -547,21 +547,63 @@ func (s *Store) DeleteInvite(nodeID string) error {
 // MarkInviteUsed marca una invitación como usada de forma atómica si aún no se
 // usó y no ha caducado (N4).
 func (s *Store) MarkInviteUsed(secretHash string, now time.Time) (bool, error) {
+	_, ok, err := s.ConsumeInvite(secretHash, now)
+	return ok, err
+}
+
+// ConsumeInvite valida y marca una invitación como usada en una sola transacción
+// SQLite si aún no se usó y no ha caducado (N4). Devuelve la invitación consumida.
+func (s *Store) ConsumeInvite(secretHash string, now time.Time) (model.Invite, bool, error) {
 	if s.IsReadOnly() {
-		return false, ErrReadOnly
+		return model.Invite{}, false, ErrReadOnly
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		err = fmt.Errorf("iniciar transacción de invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var inv model.Invite
+	var used sql.NullString
+	err = tx.QueryRow(`SELECT secret_hash, node_id, url, expires_at, used_at FROM invites WHERE secret_hash = ?`, secretHash).
+		Scan(&inv.SecretHash, &inv.NodeID, &inv.URL, &inv.ExpiresAt, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Invite{}, false, nil
+	}
+	if err != nil {
+		err = fmt.Errorf("leer invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	if used.Valid {
+		return model.Invite{}, false, nil
 	}
 	nowStr := model.FormatTime(now)
-	res, err := s.db.Exec(`UPDATE invites SET used_at = ? WHERE secret_hash = ? AND used_at IS NULL AND expires_at > ?`,
+	if inv.ExpiresAt <= nowStr {
+		return model.Invite{}, false, nil
+	}
+	res, err := tx.Exec(`UPDATE invites SET used_at = ? WHERE secret_hash = ? AND used_at IS NULL AND expires_at > ?`,
 		nowStr, secretHash, nowStr,
 	)
 	if err != nil {
 		err = fmt.Errorf("marcar invitación usada: %w", err)
 		s.trackDiskResult(err)
-		return false, err
+		return model.Invite{}, false, err
 	}
-	s.trackDiskResult(nil)
 	n, _ := res.RowsAffected()
-	return n == 1, nil
+	if n != 1 {
+		return model.Invite{}, false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		err = fmt.Errorf("confirmar uso de invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	inv.UsedAt = &nowStr
+	s.trackDiskResult(nil)
+	return inv, true, nil
 }
 
 // SaveSession guarda una sesión local del panel (P3).
