@@ -7,7 +7,7 @@
 | H2 | Panel web | `web/` salvo `embed.go` | H0 | completada |
 | H3a | Laboratorio, canales falsos, aceptación y comprobación del despliegue | `test/`, `deploy/lab/` | H0 | completada |
 | H3b | Imagen, archivos y guía de despliegue, Worker y scripts | `Dockerfile`, `deploy/`, `scripts/`, `docs/despliegue.md` | H0 | completada |
-| H4 | Canales y entrega de mensajes | `internal/channel`, `internal/delivery` | H1 | pendiente |
+| H4 | Canales y entrega de mensajes | `internal/channel`, `internal/delivery` | H1 | completada |
 | H5 | Clúster: `/sync`, invitación, unión y rotación | `internal/cluster`, `internal/setup` | H1 | completada |
 | H6 | API pública, API privada y arranque | `internal/publicapi`, `internal/adminapi`, `cmd/` | H4, H5 | pendiente |
 | H7 | Integración: aceptación en verde y revisión del panel real | todo | H2, H3a, H3b, H6 | pendiente |
