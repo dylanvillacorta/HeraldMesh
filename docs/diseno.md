@@ -52,7 +52,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   contenido alterado. La hora y el ID se comprueban **después** de autenticar, para que un tercero no pueda llenar la
   memoria de ID.
 - **C6. Repetición.** Los ID se recuerdan 150 segundos. Tras reiniciar se pierde esa memoria, así que se rechaza
-  cualquier petición con hora anterior al arranque del proceso.
+  cualquier petición con hora anterior al arranque del proceso. Límite aceptado: un sobre capturado de un nodo con el
+  reloj adelantado se puede repetir una vez tras un reinicio, dentro de esos 60 segundos; fusionar dos veces lo mismo no
+  cambia nada.
 - **C7. Almacenamiento.** `secret_enc` y `payload_enc` llevan delante el `key_id` y autentican el ID de su registro,
   para que un secreto no pueda moverse a otra fila.
 - **C8. Identidad del nodo.** Cada nodo genera un par X25519. La pública va en `nodes`; la privada, en `local`,
@@ -61,8 +63,10 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   Si la respuesta trae un sobre válido, se usa la hora del sobre, porque Cloudflare pone su propia `Date`.
   Un desvío mayor de 30 segundos produce un aviso en el panel; mayor de 60, un aviso grave.
 - **C10. Límite de `/sync`.** Cuerpo de hasta 16 MB. Plazo de 10 segundos por petición saliente, salvo que se indique
-  otro. Un cuerpo de más de 1 MB, o sin longitud declarada, espera turno: como mucho 4 a la vez, para que nadie agote la
-  memoria sin tener la clave. El cliente no sigue redirecciones.
+  otro. El cliente no sigue redirecciones. Quien no tiene la clave no puede agotar la memoria ni las conexiones:
+  todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 64 MB, contado por lo que de verdad se ha
+  recibido y no por lo declarado; todo cuerpo, también el pequeño, debe llegar a un ritmo mínimo; y una conexión que
+  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta.
 
 ## 3. Unión y retiro de nodos
 
@@ -86,7 +90,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **N8. Volver a unirse.** Un nodo ya configurado puede pegar un código nuevo desde su pantalla de clúster. Conserva
   sus mensajes y fusiona la configuración con R4 y R5.
 - **N9. Quitar un nodo.** Un nodo no puede quitarse a sí mismo. Al quitar otro: se marca como borrado, se le avisa con
-  la clave vieja (mejor esfuerzo, 3 segundos), se genera la clave nueva con época + 1 y se reparte con `key_rotate`.
+  la clave vieja (mejor esfuerzo, 3 segundos), se genera la clave nueva con época + 1 y se reparte con `key_rotate`. Las
+  invitaciones sin usar para ese nombre quedan anuladas, también en los demás nodos cuando reciben el borrado.
 - **N10. `key_rotate`.** Va en un sobre cifrado con la clave anterior. Dentro, la clave nueva va envuelta con una clave
   derivada del secreto X25519 entre el nodo que rota y el que recibe. El nodo retirado conoce la clave anterior, pero
   no puede abrir el envoltorio ni fabricar uno válido en nombre de otro. Incluye la lista de registros de nodos.
@@ -236,6 +241,7 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 
 ## 5. Almacenamiento
 
+- **S0. Permisos.** La base y sus archivos auxiliares se crean solo para el usuario del servicio (0600).
 - **S1. Escritura.** Los mensajes se escriben en segundo plano por lotes. El envío y la respuesta nunca esperan a
   SQLite.
 - **S2. Disco con error.** El nodo sigue funcionando desde memoria, anota el error una vez por minuto en el log, avisa
@@ -265,7 +271,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **P3. Sesión.** ID aleatorio de 32 bytes; en SQLite solo su hash. Dura 12 horas y no se comparte entre nodos. Si el
   disco falla, la sesión vive en memoria. Cookie `hm_session` con `HttpOnly`, `SameSite=Strict` y `Path=/`.
 - **P4. Origen.** Todo método distinto de `GET` y `HEAD` exige la cabecera `Origin` con el mismo host y puerto que
-  `Host`; si falta o no coincide, 403. Vale también para `/api/setup` y `/api/login`.
+  `Host`; si falta o no coincide, 403. Vale también para `/api/setup` y `/api/login`. En todos los métodos, `Host` debe
+  ser `localhost` o una dirección IP; con cualquier otro nombre, 403: así una página ajena no puede hacer que su dominio
+  apunte al panel.
 - **P5. Fuerza bruta.** Diez intentos fallidos de inicio de sesión por minuto en el nodo; después, 429. Un usuario
   inexistente tarda lo mismo que una contraseña errónea.
 - **P6. Cabeceras.** `Content-Security-Policy` que solo permite el propio origen, `X-Content-Type-Options: nosniff`,
