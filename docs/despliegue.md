@@ -26,11 +26,14 @@ Está pensada para seguirla de principio a fin sin conocer la arquitectura inter
   - Arquitectura `amd64` (`x86_64`) o `arm64` (`aarch64`).
   - Acceso saliente a internet por HTTPS (443) y SMTP si usas correo (465 o 587). **No necesitas abrir puertos entrantes** en el router ni en el cortafuegos.
   - Acceso por SSH para administrar el panel.
+  - `unzip`, para abrir el paquete de despliegue (`sudo apt install unzip` en Debian o Ubuntu).
 - **Cuenta gratuita de Cloudflare** con tu dominio `tudominio.com` activo.
 - **En tu equipo local** (para publicar el Worker y comprobar el despliegue):
   - Node.js 22 o 24 (incluye `npx`).
   - Go 1.27 (solo si quieres ejecutar `go run ./test/smoke`).
   - `curl`.
+  - `ssh`, `scp` y la herramienta `gh` de GitHub con la sesión iniciada (`gh auth login`), para descargar el paquete.
+  - Una copia del repositorio (solo para `test/smoke`, sección 10.1).
 - **Un canal de notificación listo** (al menos uno):
   - **Telegram:** token del bot (`@BotFather`) y `chat_id`.
   - **Correo (SMTP):** servidor, puerto (`465` TLS o `587` STARTTLS), usuario, contraseña, remitente y destinatarios.
@@ -60,67 +63,109 @@ En distribuciones sin `systemd-timesyncd`, instala y habilita `chrony` o `ntpsec
 
 Cada nodo tiene **su propio Tunnel** para que el Worker y el resto de nodos puedan dirigirse a él de forma individual.
 
-Puedes hacerlo desde cualquier equipo con `cloudflared` (o usando el contenedor oficial):
+No hace falta instalar `cloudflared`: se usa su imagen oficial. Haz esta sección **una sola vez**, en el servidor `n1`
+(o en cualquier Linux con Docker). Si tu usuario necesita `sudo` para usar Docker, añádelo dentro de la función.
 
 ```bash
-# Inicia sesión en Cloudflare (abre un enlace en tu navegador)
-cloudflared tunnel login
+mkdir -p ~/.cloudflared
+cf() {
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/h \
+    -v "$HOME/.cloudflared:/h/.cloudflared" \
+    cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4 "$@"
+}
+# Muestra un enlace: ábrelo en tu navegador y elige tu dominio.
+cf tunnel login
 ```
 
-### Para 1 nodo (`n1`)
+Crea un Tunnel y un registro DNS por cada nodo que vayas a tener:
 
 ```bash
-cloudflared tunnel create heraldmesh-n1
-cloudflared tunnel route dns heraldmesh-n1 n1.tudominio.com
+# Para 1, 2 o 3 nodos
+cf tunnel create heraldmesh-n1
+cf tunnel route dns heraldmesh-n1 n1.tudominio.com
 ```
-
-### Para 2 nodos (`n1` y `n2`)
-
-Ejecuta además:
 
 ```bash
-cloudflared tunnel create heraldmesh-n2
-cloudflared tunnel route dns heraldmesh-n2 n2.tudominio.com
+# Solo con 2 o 3 nodos
+cf tunnel create heraldmesh-n2
+cf tunnel route dns heraldmesh-n2 n2.tudominio.com
 ```
-
-### Para 3 nodos (`n1`, `n2` y `n3`)
-
-Ejecuta además:
 
 ```bash
-cloudflared tunnel create heraldmesh-n3
-cloudflared tunnel route dns heraldmesh-n3 n3.tudominio.com
+# Solo con 3 nodos
+cf tunnel create heraldmesh-n3
+cf tunnel route dns heraldmesh-n3 n3.tudominio.com
 ```
 
-Al crear cada Tunnel, `cloudflared` imprime su UUID (`ID_DEL_TUNNEL_N1`, etc.) y guarda un archivo `<UUID>.json` en `~/.cloudflared/`. Guarda cada UUID y su archivo JSON para copiarlo al servidor correspondiente como `credentials.json`.
+Cada `tunnel create` muestra el UUID del Tunnel (`ID_DEL_TUNNEL_N1`, etc.) y guarda `~/.cloudflared/<UUID>.json`. Ese
+archivo es la credencial de **ese** nodo y va a su servidor como `credentials.json`. `cert.pem`, en la misma carpeta, da
+control sobre tus Tunnel: no lo copies a los demás servidores.
 
 > **Importante:** Universal SSL gratuito de Cloudflare cubre `tudominio.com` y subdominios de primer nivel como `n1.tudominio.com`. No uses subdominios anidados como `n1.alertas.tudominio.com`.
+
+### 3.1 Desactivar el bloqueo de bots de Cloudflare
+
+Los clientes de `/notify` y los nodos al usar `/sync` no son navegadores. En el panel de Cloudflare, dentro de tu dominio:
+
+1. Ve a **Security** → **Settings**, filtra por **Bot traffic** y deja **Bot Fight Mode** desactivado. En el plan
+   gratuito no se puede omitir con reglas WAF ni con Page Rules: solo sirve apagarlo.
+2. **Browser Integrity Check** viene activado. Puedes dejarlo así. Si una petición responde con el **error 1010**, crea
+   en **Security** → **Security rules** una regla personalizada con acción **Skip**, marca **Browser Integrity Check** y
+   usa esta expresión (con tus nombres):
+
+```text
+(http.host in {"notifier.tudominio.com" "n1.tudominio.com" "n2.tudominio.com" "n3.tudominio.com"} and http.request.uri.path in {"/notify" "/sync" "/health"})
+```
 
 ---
 
 ## 4. Archivos por nodo
 
-En **cada servidor**, crea la estructura:
+### 4.1 Llevar el paquete de despliegue a cada servidor
+
+El paquete está en el GitHub Release, y el repositorio es privado. Descárgalo **en tu equipo** y cópialo:
 
 ```bash
-mkdir -p ~/heraldmesh/cloudflared
-cd ~/heraldmesh
+gh release download v0.0.1 --repo dylanvillacorta/heraldmesh --pattern "*despliegue.zip" --pattern SHA256SUMS
+scp heraldmesh-v0.0.1-despliegue.zip SHA256SUMS usuario@servidor-n1:
 ```
 
-Copia dentro:
-- `~/heraldmesh/compose.yaml` (desde `deploy/node/compose.yaml` del paquete de despliegue).
-- `~/heraldmesh/cloudflared/config.yml` (desde `deploy/node/cloudflared/config.yml`).
-- `~/heraldmesh/cloudflared/credentials.json` (el archivo `<UUID>.json` del Tunnel de **ese** nodo).
+En **cada servidor**, comprueba la suma, extrae y coloca los archivos:
 
-Ajusta los permisos del archivo de credenciales para que `cloudflared` (que corre con el usuario `65532:65532`) pueda leerlo sin exponerlo al resto de usuarios locales:
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+unzip -o heraldmesh-v0.0.1-despliegue.zip -d ~/heraldmesh-paquete
+mkdir -p ~/heraldmesh/cloudflared
+chmod 755 ~/heraldmesh/cloudflared
+cp ~/heraldmesh-paquete/deploy/node/compose.yaml ~/heraldmesh/
+cp ~/heraldmesh-paquete/deploy/node/cloudflared/config.yml ~/heraldmesh/cloudflared/
+```
+
+`sha256sum` debe responder `OK` para el zip.
+
+Copia además la credencial del Tunnel de **ese** nodo como `~/heraldmesh/cloudflared/credentials.json`. En el servidor
+donde creaste los Tunnel:
+
+```bash
+# Para el propio n1
+cp ~/.cloudflared/ID_DEL_TUNNEL_N1.json ~/heraldmesh/cloudflared/credentials.json
+# Para otro nodo (antes, crea allí la carpeta con las órdenes de arriba)
+scp ~/.cloudflared/ID_DEL_TUNNEL_N2.json usuario@servidor-n2:heraldmesh/cloudflared/credentials.json
+```
+
+### 4.2 Permisos
+
+`cloudflared` corre en el contenedor como el usuario `65532`, así que el archivo debe ser suyo. En cada servidor:
 
 ```bash
 chmod 644 ~/heraldmesh/cloudflared/config.yml
 sudo chown 65532:65532 ~/heraldmesh/cloudflared/credentials.json
-sudo chmod 600 ~/heraldmesh/cloudflared/credentials.json
+sudo chmod 400 ~/heraldmesh/cloudflared/credentials.json
 ```
 
-*(Si no tienes `sudo` o no deseas cambiar el dueño, usa `chmod 644 ~/heraldmesh/cloudflared/credentials.json`, sabiendo que cualquier usuario local del servidor podría leer ese archivo).*
+Con otro dueño y esos permisos, `cloudflared` termina con `couldn't read tunnel credentials ... permission denied`.
+
+### 4.3 Configurar el Tunnel
 
 En `~/heraldmesh/cloudflared/config.yml`, reemplaza `ID_DEL_TUNNEL_N1` y `n1.tudominio.com` por los de ese nodo (`n1`, `n2` o `n3`):
 
@@ -134,11 +179,10 @@ ingress:
   - service: http_status:404
 ```
 
-### Comprobar `config.yml` antes de arrancar
-
-Puedes validar la sintaxis y cada ruta con la misma imagen de `cloudflared`:
+Valida el archivo y cada ruta con la misma imagen de `cloudflared`:
 
 ```bash
+cd ~/heraldmesh
 docker run --rm -v "$PWD/cloudflared:/etc/cloudflared:ro" \
   cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4 \
   tunnel --config /etc/cloudflared/config.yml ingress validate
@@ -153,9 +197,31 @@ done
 
 Debe mostrar `Matched rule #0` (`http://heraldmesh:8080`) para `/notify`, `/sync` y `/health`, y `Matched rule #1` (`http_status:404`) para `/`, `/api` y `/api/setup`.
 
-### Nota sobre `compose.yaml`
+### 4.4 Permiso para descargar la imagen
 
-El archivo `deploy/node/compose.yaml` viene endurecido:
+El paquete `ghcr.io/dylanvillacorta/heraldmesh` nace privado: sin permiso, `docker compose up` falla con `denied` o
+`unauthorized`. Elige una de las dos salidas.
+
+**A. Iniciar sesión en cada servidor (recomendada).**
+
+1. En GitHub crea un **token clásico** con **solo** el alcance `read:packages`:
+   <https://github.com/settings/tokens/new?scopes=read:packages>. Ponle caducidad y anótala.
+2. En cada servidor, con el mismo usuario (y el mismo `sudo`, si lo usas) con el que ejecutarás `docker compose`:
+
+```bash
+read -rs CR_PAT   # pega el token y pulsa Intro; no se muestra ni queda en el historial
+echo "$CR_PAT" | docker login ghcr.io -u dylanvillacorta --password-stdin
+unset CR_PAT
+```
+
+Docker guarda el token en `~/.docker/config.json` sin cifrar; por eso no debe tener ningún otro alcance.
+
+**B. Hacer público el paquete.** En GitHub, en el paquete `heraldmesh` → **Package settings** → **Change visibility** →
+**Public**. Los servidores ya no necesitan token, pero cualquiera podrá descargar la imagen y GitHub no permite volver a
+hacerlo privado.
+
+### 4.5 Qué trae `compose.yaml`
+
 - Publica el panel (`8081`) **solo en `127.0.0.1`**. El puerto `8080` no se expone al servidor; solo `cloudflared` llega a él por la red interna de Docker.
 - Sistema de archivos de solo lectura (`read_only: true`), salvo el volumen `data` montado en `/data` y un `tmpfs` en `/tmp`.
 - Sin capacidades de Linux (`cap_drop: [ALL]`) y `no-new-privileges:true`.
@@ -173,7 +239,7 @@ docker compose up -d
 docker compose ps
 ```
 
-Espera a que `heraldmesh` aparezca como `healthy` (unos segundos). Para ver el código de un solo uso del asistente inicial:
+Espera a que `heraldmesh` aparezca como `healthy` (unos 30 segundos). Para ver el código de un solo uso del asistente inicial:
 
 ```bash
 docker compose logs heraldmesh | grep "codigo de configuracion"
@@ -325,30 +391,38 @@ Los dos elementos que no se pueden perder en un nodo son el volumen `/data` (que
 
 ### 11.1 Copia de seguridad de `/data` y `cluster.key`
 
-Desde `~/heraldmesh` en el servidor (sin exponer la clave en logs):
+Desde `~/heraldmesh` en el servidor. El volumen se llama `heraldmesh_data` porque la carpeta es `heraldmesh`
+(compruébalo con `docker volume ls`):
 
 ```bash
+cd ~/heraldmesh
 # Copia consistente deteniendo momentáneamente el servicio (en un clúster de 2-3 nodos, los demás siguen atendiendo)
 docker compose stop heraldmesh
+mkdir -p backups && chmod 700 backups
 docker run --rm \
   -v heraldmesh_data:/data:ro \
   -v "$PWD/backups:/backup" \
-  alpine:latest tar czf "/backup/heraldmesh-data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /data .
+  alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
+  sh -c 'umask 077 && tar czf "/backup/heraldmesh-data-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C /data .'
 docker compose start heraldmesh
 ```
 
-*(Si el nombre del proyecto de Compose no es `heraldmesh`, comprueba el nombre real del volumen con `docker volume ls`).*
-
-Guarda también el archivo `cluster.key` descargado en el asistente inicial fuera del servidor, cifrado.
+El archivo contiene `cluster.key` y queda a nombre de `root`. Sácalo del servidor y guárdalo cifrado. Guarda igual, fuera
+del servidor, la copia de `cluster.key` que descargaste en el asistente inicial.
 
 ### 11.2 Restaurar `/data`
 
+Cambia `ARCHIVO_DE_COPIA.tar.gz` por el nombre real (`sudo ls backups`). La orden comprueba que la copia se puede leer
+**antes** de borrar nada:
+
 ```bash
+cd ~/heraldmesh
 docker compose stop heraldmesh
 docker run --rm \
   -v heraldmesh_data:/data \
   -v "$PWD/backups:/backup:ro" \
-  alpine:latest sh -c "find /data -mindepth 1 -delete && tar xzf /backup/ARCHIVO_DE_COPIA.tar.gz -C /data && chown -R 65532:65532 /data && if [ -f /data/cluster.key ]; then chmod 600 /data/cluster.key; fi"
+  alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e \
+  sh -c 'f=/backup/ARCHIVO_DE_COPIA.tar.gz; tar tzf "$f" >/dev/null && find /data -mindepth 1 -delete && tar xzf "$f" -C /data && chown -R 65532:65532 /data && if [ -f /data/cluster.key ]; then chmod 600 /data/cluster.key; fi'
 docker compose start heraldmesh
 ```
 
@@ -406,5 +480,9 @@ Gracias a `stop_grace_period: 30s`, el nodo saliente cede sus pendientes al sigu
 | `POST /notify` devuelve `503` desde un único nodo | El canal externo (Telegram/SMTP) está caído o inaccesible | Revisa el estado del destino en el panel; un solo nodo no devuelve `202`. |
 | `POST /notify` devuelve `401` tras crear un token | El token aún no se sincronizó a todos los nodos o está pausado/revocado | Espera unos segundos (el Worker reintenta en otro nodo) y confirma que el token y el cliente estén habilitados. |
 | Cloudflare devuelve error `1027` | Se agotó la cuota gratuita diaria de 100 000 peticiones del Worker | Espera al reinicio diario (00:00 UTC). Los clientes que admitan varias URL pueden usar `n1` y `n2` como respaldo. |
-| `cloudflared` no conecta | `ID_DEL_TUNNEL` o `credentials.json` no coinciden, o bloqueo saliente en el puerto 7844/443 | Ejecuta la validación de `config.yml` (sección 4) y revisa `docker compose logs cloudflared`. |
+| `docker compose up` o `pull` termina con `denied` o `unauthorized` | El paquete de ghcr.io es privado y el servidor no inició sesión, o el token caducó | Sección 4.4. |
+| `cloudflared` reinicia con `couldn't read tunnel credentials` | `credentials.json` no pertenece a `65532` | Sección 4.2. |
+| Clientes o nodos reciben `403` o una página de desafío de Cloudflare | Bot Fight Mode está activado | Desactívalo (sección 3.1); las reglas no lo omiten. |
+| Cloudflare responde con el error `1010` | Browser Integrity Check rechaza al cliente | Regla personalizada con acción **Skip** (sección 3.1). |
+| `cloudflared` no conecta | `ID_DEL_TUNNEL` o `credentials.json` no coinciden, o bloqueo saliente en el puerto 7844/443 | Ejecuta la validación de `config.yml` (sección 4.3) y revisa `docker compose logs cloudflared`. |
 | El contenedor no escribe en `/data` | Permisos incorrectos tras una restauración manual | Asegúrate de que el contenido de `/data` pertenezca a `65532:65532`. |
