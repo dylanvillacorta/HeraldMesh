@@ -272,7 +272,7 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 
 - **P1. Código inicial.** Ocho caracteres sin ambiguos, en formato `XXXX-XXXX`. Se imprime en el log en cada arranque
   sin configurar, y cambia en cada arranque. Tras 10 intentos fallidos se genera otro y se imprime.
-- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; hasta 2 cálculos a la vez.
+- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; un cálculo a la vez.
 - **P3. Sesión.** ID aleatorio de 32 bytes; en SQLite solo su hash. Dura 12 horas y no se comparte entre nodos. Si el
   disco falla, la sesión vive en memoria. Cookie `hm_session` con `HttpOnly`, `SameSite=Strict` y `Path=/`.
 - **P4. Origen.** Todo método distinto de `GET` y `HEAD` exige la cabecera `Origin` con el mismo host y puerto que
