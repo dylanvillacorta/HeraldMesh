@@ -127,8 +127,7 @@ type Cluster struct {
 	queueStatusFn       func() QueueStatus
 	disableAutoPush     bool
 
-	replay       *replayCache
-	largeBodySem chan struct{}
+	replay *replayCache
 
 	msgHandler atomic.Pointer[MessageHandler]
 
@@ -260,7 +259,6 @@ func New(opts Options) (*Cluster, error) {
 		queueStatusFn:       opts.QueueStatusFn,
 		disableAutoPush:     opts.DisableAutoPush,
 		replay:              newReplayCache(ReplayTTL),
-		largeBodySem:        make(chan struct{}, MaxConcurrentLargeBodies),
 		privKey:             append([]byte(nil), opts.PrivateKey...),
 		peers:               make(map[string]*peerState),
 		inviteSecrets:       make(map[string]inviteSecretEntry),
