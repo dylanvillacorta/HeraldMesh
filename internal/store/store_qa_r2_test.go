@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -296,5 +298,105 @@ func TestQA2_SentIsFinalOnDiskAndArchiveRepeats_L10_M5(t *testing.T) {
 		if m, found, err := st.GetMessage(archivedID); err != nil || !found || m.Status() != model.MessageSent {
 			t.Fatalf("ronda %d: archivado found=%v estado=%s err=%v", round, found, m.Status(), err)
 		}
+	}
+}
+
+// S3: tras un corte quedan -wal y -shm, y SQLite abre sin error una base que no se puede
+// escribir. Debe quedar en modo degradado y conservar lo que solo estaba en el -wal.
+func TestQA2_ReadOnlyVolumeAfterCrash_S3(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a root no le afectan los permisos")
+	}
+	kr := newTestKeyring(t)
+	source := filepath.Join(t.TempDir(), DBFileName)
+	st, err := Open(Options{Path: source, Keyring: kr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	st.EnqueueMessage(testMessage("m-corte", "tk_1", model.FormatTime(time.Now()), model.DeliveryPending))
+	if err := st.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copia con la base en marcha, como la dejaría un corte. Windows tiene bloqueado el
+	// -shm: se crea abriendo la copia antes de quitarle la escritura.
+	dir := t.TempDir()
+	crashed := filepath.Join(dir, DBFileName)
+	for _, suf := range []string{"", "-wal"} {
+		if err := copyFile(source+suf, crashed+suf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyFile(source+"-shm", crashed+"-shm"); err != nil {
+		if err := os.WriteFile(crashed+"-shm", make([]byte, 32768), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fi, err := os.Stat(crashed + "-wal"); err != nil || fi.Size() == 0 {
+		t.Fatalf("la copia no tiene -wal: %v", err)
+	}
+	setMode := func(dirMode, fileMode os.FileMode) {
+		for _, suf := range []string{"", "-wal", "-shm"} {
+			if err := os.Chmod(crashed+suf, fileMode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(dir, dirMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setMode(0o500, 0o400)
+	defer setMode(0o700, 0o600)
+
+	ro, err := Open(Options{Path: crashed, Keyring: kr})
+	if err != nil {
+		t.Fatalf("abrir: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if !ro.IsReadOnly() || ro.DiskStatus().OK || !ro.DiskStatus().ReadOnly {
+		t.Fatalf("S3: no quedó en modo degradado: %+v", ro.DiskStatus())
+	}
+	pending, err := ro.LoadPendingMessages()
+	if err != nil || len(pending) != 1 || pending[0].Message != "Contenido secreto" {
+		t.Fatalf("S3: se perdió lo que había en el -wal: %+v (err=%v)", pending, err)
+	}
+	if err := ro.SaveRecords(nil); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("SaveRecords en modo degradado: %v", err)
+	}
+}
+
+// S3: tras un cierre limpio no hay -wal, y en una carpeta de solo lectura SQLite no puede
+// crearlo. También es modo degradado, no un fallo al arrancar.
+func TestQA2_ReadOnlyVolumeAfterCleanClose_S3(t *testing.T) {
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("hace falta una carpeta en la que no se puedan crear archivos")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, DBFileName)
+	kr := newTestKeyring(t)
+	st, err := Open(Options{Path: path, Keyring: kr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.EnqueueMessage(testMessage("m-limpio", "tk_1", model.FormatTime(time.Now()), model.DeliveryPending))
+	if err := st.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Chmod(path, 0o400), os.Chmod(dir, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+
+	ro, err := Open(Options{Path: path, Keyring: kr})
+	if err != nil {
+		t.Fatalf("abrir: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+	if pending, err := ro.LoadPendingMessages(); err != nil || len(pending) != 1 || !ro.IsReadOnly() {
+		t.Fatalf("S3: solo lectura %v, %d pendientes, err=%v", ro.IsReadOnly(), len(pending), err)
 	}
 }

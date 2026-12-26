@@ -332,6 +332,20 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+func isCannotOpenError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unable to open database file")
+}
+
+// checkWritable ejecuta una escritura que no afecta a ninguna fila (BEGIN IMMEDIATE no
+// sirve: SQLite lo acepta en una base de solo lectura). Con -wal y -shm presentes,
+// SQLite abre sin error una base que no se puede escribir y solo falla al hacerlo (S3).
+func checkWritable(db *sql.DB) error {
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE version < 0`); err != nil {
+		return fmt.Errorf("comprobar la escritura en SQLite: %w", err)
+	}
+	return nil
+}
+
 func isReadOnlyError(err error) bool {
 	if err == nil {
 		return false
@@ -443,6 +457,14 @@ func Open(opts Options) (*Store, error) {
 		db.SetMaxOpenConns(1)
 		err = runMigrations(db)
 		if err == nil {
+			if roErr := checkWritable(db); isReadOnlyError(roErr) {
+				// S3: se sigue con esta conexión, que ya lee lo que quedó en el -wal.
+				s.readOnly = true
+				s.diskOK = false
+				s.diskErr = roErr.Error()
+				s.lastErrAt = nowFn().UTC()
+				s.logger.Warn("base de datos abierta en modo degradado de solo lectura", "error", roErr.Error())
+			}
 			s.db = db
 			go s.writerLoop()
 			return s, nil
@@ -453,11 +475,16 @@ func Open(opts Options) (*Store, error) {
 		}
 	}
 
-	// Si la base ya existe y el fallo es de solo lectura/permisos, entrar en modo degradado (S3).
-	if _, statErr := os.Stat(opts.Path); statErr == nil && isReadOnlyError(err) {
+	// Si la base ya existe y el fallo es de solo lectura/permisos, entrar en modo degradado
+	// (S3). Tras un cierre limpio no hay -wal y el fallo es que no se puede crear.
+	if _, statErr := os.Stat(opts.Path); statErr == nil && (isReadOnlyError(err) || isCannotOpenError(err)) {
 		openPath, tmpDir, prepErr := prepareReadOnlyPath(opts.Path)
 		if prepErr != nil {
 			return nil, fmt.Errorf("preparar SQLite en modo degradado: %w", prepErr)
+		}
+		if wal, walErr := os.Stat(opts.Path + "-wal"); tmpDir == "" && walErr == nil && wal.Size() > 0 {
+			// Sin copia temporal se ignoraría el -wal: mejor no arrancar que perder lo último.
+			return nil, fmt.Errorf("copiar la base con cambios en -wal a una carpeta temporal: %w", err)
 		}
 		roDB, roErr := sql.Open("sqlite", sqliteDSNReadOnly(openPath, tmpDir == ""))
 		if roErr != nil {
