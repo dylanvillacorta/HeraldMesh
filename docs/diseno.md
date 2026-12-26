@@ -64,7 +64,7 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   Un desvío mayor de 30 segundos produce un aviso en el panel; mayor de 60, un aviso grave.
 - **C10. Límite de `/sync`.** Cuerpo de hasta 16 MB. Plazo de 10 segundos por petición saliente, salvo que se indique
   otro. El cliente no sigue redirecciones. Quien no tiene la clave no puede agotar la memoria ni las conexiones:
-  todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 64 MB, contado por lo que de verdad se ha
+  todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 32 MB, contado por lo que de verdad se ha
   recibido y no por lo declarado; todo cuerpo, también el pequeño, debe llegar a un ritmo mínimo; y una conexión que
   aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta.
 
@@ -163,9 +163,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   enteros, mínimo 1. El token define su límite entre 1 y 6 000.
 - **M12. Tokens inválidos.** Hasta 60 por minuto en todo el nodo; después, 429 a los inválidos. Los válidos no se ven
   afectados.
-- **M13. Capacidad.** 10 000 mensajes propios pendientes y 128 MB de contenido en memoria, contando también el de los
+- **M13. Capacidad.** 10 000 mensajes propios pendientes y 32 MB de contenido en memoria, contando también el de los
   terminados que aún no se pueden liberar (M14). Al superar cualquiera, 503.
-  Las copias de otros nodos cuentan aparte, hasta 20 000 y 128 MB; llena, no se confirma la copia.
+  Las copias de otros nodos cuentan aparte, hasta 20 000 y 32 MB; llena, no se confirma la copia.
 - **M14. Memoria.** Un mensaje terminado conserva su contenido en memoria solo mientras falte escribirlo en disco o
   falten confirmaciones de `msg_done`. Después queda un resumen (ID, huella, fechas, dueño, turno y estados) hasta
   cumplir 24 horas desde su creación. El detalle, el historial y el reintento manual toman el contenido de SQLite. Un
@@ -262,6 +262,11 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   renombra al final; un `cluster.key` sin base cuenta como nodo sin configurar y, antes de crear otro, se guarda una
   copia con la fecha en el nombre. Los archivos `-wal` y `-shm` que queden de una base que ya no está se apartan igual,
   porque SQLite los aplicaría a la base nueva.
+
+- **S9. Consumo.** El servicio cabe en un servidor pequeño: en reposo no pasa de unas decenas de MB, también tras el
+  asistente, un inicio de sesión o un pico de carga, porque devuelve al sistema la memoria que ya no usa; y con todas
+  las colas llenas se queda por debajo del límite que fija `compose.yaml`. Los registros de los contenedores rotan y
+  tienen tope. El espacio que libera la purga se reutiliza.
 
 ## 6. Panel y API privada
 
