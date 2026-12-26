@@ -162,6 +162,17 @@ func TestCascadeAndLookup_R7_R13_M6_L5(t *testing.T) {
 	if len(order) != 2 || order[0].Record.ID != "n3" || order[1].Record.ID != "n1" {
 		t.Fatalf("L5: orden circular inesperado desde n2: %+v", order)
 	}
+
+	// L5 y N16: el orden sigue siendo circular desde un dueño que ya no está habilitado.
+	if _, err := st.PutLocal(model.KindNode, "n2", model.NodeData{PublicKey: pub, Enabled: false}, false); err != nil {
+		t.Fatal(err)
+	}
+	for from, want := range map[string]string{"n2": "n3", "n0": "n1", "n9": "n1"} {
+		order := st.Snapshot().EnabledNodesCircular(from)
+		if len(order) != 2 || order[0].Record.ID != want {
+			t.Fatalf("L5: orden circular inesperado desde %s: %+v", from, order)
+		}
+	}
 }
 
 func TestConflictDetection_R8(t *testing.T) {
