@@ -8,12 +8,13 @@
     - dist/heraldmesh-<Version>-linux-arm64.tar.gz (binario con permiso 0755)
     - dist/heraldmesh-<Version>-despliegue.zip (deploy/node, deploy/worker y docs/despliegue.md con rutas '/')
     - dist/SHA256SUMS
+    - dist/release.json (versión, commit e ID de la imagen)
     - Imagen local ghcr.io/dylanvillacorta/heraldmesh:<Version> con linux/amd64 y linux/arm64
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)]
-  [ValidatePattern('^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')]
+  [ValidatePattern('^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$', Options = 'None')]
   [string]$Version
 )
 
@@ -41,8 +42,9 @@ $revision = ($revRaw -join "`n").Trim()
 if ($revCode -ne 0 -or [string]::IsNullOrWhiteSpace($revision)) {
   throw 'No se pudo obtener el commit actual (HEAD).'
 }
+if ($LASTEXITCODE -ne 0) { throw 'No se pudo consultar git status.' }
 if (-not [string]::IsNullOrWhiteSpace(($dirtyOut -join "`n"))) {
-  Write-Warning 'El árbol de Git tiene cambios sin confirmar; los artefactos podrían no coincidir con HEAD.'
+  throw 'El árbol de Git no está limpio: el release se construye de un commit (docs/verificacion.md, sección 6).'
 }
 $created = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
@@ -56,7 +58,11 @@ foreach ($ef in $expectedFiles) {
   if (Test-Path $efPath) { Remove-Item -Force $efPath }
 }
 $shaPath = Join-Path $DistDir 'SHA256SUMS'
-if (Test-Path $shaPath) { Remove-Item -Force $shaPath }
+$releaseJsonPath = Join-Path $DistDir 'release.json'
+# Se borran primero: un fallo a mitad no puede dejar datos de una construcción anterior.
+foreach ($old in @($shaPath, $releaseJsonPath)) {
+  if (Test-Path $old) { Remove-Item -Force $old }
+}
 
 Write-Host "Construyendo panel (web/) para $Version..."
 Push-Location $WebDir
@@ -282,10 +288,28 @@ foreach ($name in $expectedFiles) {
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($shaPath, ($sumLines -join "`n") + "`n", $utf8NoBom)
 
+# Anotar el commit solo si no cambió durante la construcción.
+$ErrorActionPreference = 'Continue'
+$global:LASTEXITCODE = 0
+$revAfter = (& git -C $RepoRoot rev-parse HEAD 2>&1) -join "`n"
+$revAfterCode = $LASTEXITCODE
+$dirtyAfter = (& git -C $RepoRoot status --porcelain 2>&1) -join "`n"
+$dirtyAfterCode = $LASTEXITCODE
+$imageId = (& docker image inspect $ImageTag --format '{{.Id}}' 2>&1) -join "`n"
+$imageIdCode = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($revAfterCode -ne 0 -or $dirtyAfterCode -ne 0 -or $revAfter.Trim() -ne $revision -or $dirtyAfter.Trim()) {
+  throw "El commit o los archivos cambiaron durante la construcción; vuelve a ejecutar release.ps1. $dirtyAfter"
+}
+if ($imageIdCode -ne 0) { throw "No se pudo leer el ID de ${ImageTag}: $imageId" }
+$releaseInfo = [ordered]@{ version = $Version; commit = $revision; image_id = $imageId.Trim(); created = $created }
+[System.IO.File]::WriteAllText($releaseJsonPath, (($releaseInfo | ConvertTo-Json) -replace "`r`n", "`n") + "`n", $utf8NoBom)
+
 Write-Host ''
 Write-Host "Release $Version construido en ${DistDir}:"
 foreach ($name in $expectedFiles) {
   Write-Host "  - $name"
 }
 Write-Host '  - SHA256SUMS'
+Write-Host "  - release.json (commit $revision)"
 Write-Host "  - Imagen local: $ImageTag (linux/amd64, linux/arm64)"

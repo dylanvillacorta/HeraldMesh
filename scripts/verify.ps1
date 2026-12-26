@@ -30,6 +30,8 @@ $ReportPath = Join-Path $DistDir 'verificacion.json'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
+# Un corte a mitad no puede dejar el informe correcto de una ejecución anterior.
+if (Test-Path $ReportPath) { Remove-Item -Force $ReportPath }
 
 function Write-Report {
   param(
@@ -150,10 +152,25 @@ try {
 }
 
 # Los tres primeros pasos corren en paralelo mediante Jobs de PowerShell 5.1.
-$goJob = Start-Job -Name 'go' -ArgumentList $RepoRoot, $GoRaceImage, $GoModVolume, $GoBuildVolume, (Join-Path $LogsDir 'go.log') -ScriptBlock {
-  param($root, $image, $modVol, $buildVol, $logFile)
+# El paso de Go prueba el commit exportado, como el CI: así el panel puede recompilar web/dist al mismo tiempo sin que
+# go:embed lo lea a medias. Con -PermitirSucio se monta la carpeta tal como está.
+$goSource = ''
+if (-not $isDirty) {
+  $goSource = Join-Path $LogsDir 'fuente.tar'
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $global:LASTEXITCODE = 0
+  $archiveOut = & git -C $RepoRoot archive --format=tar -o $goSource $commit 2>&1
+  $archiveCode = $LASTEXITCODE
+  $ErrorActionPreference = $prevEap
+  if ($archiveCode -ne 0) { throw "git archive falló: $($archiveOut -join "`n")" }
+}
+
+$goJob = Start-Job -Name 'go' -ArgumentList $RepoRoot, $GoRaceImage, $GoModVolume, $GoBuildVolume, (Join-Path $LogsDir 'go.log'), $goSource -ScriptBlock {
+  param($root, $image, $modVol, $buildVol, $logFile, $source)
   $ErrorActionPreference = 'Continue'
   $utf8 = New-Object System.Text.UTF8Encoding($false)
+  try { [Console]::OutputEncoding = $utf8 } catch { Write-Verbose 'sin consola' }
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $status = 'ok'
   $errMsg = $null
@@ -161,6 +178,7 @@ $goJob = Start-Job -Name 'go' -ArgumentList $RepoRoot, $GoRaceImage, $GoModVolum
   try {
     $script = @'
 set -e
+if [ -f /fuente.tar ]; then mkdir /tmp/src && tar -xf /fuente.tar -C /tmp/src && cd /tmp/src; fi
 unformatted="$(gofmt -l .)"
 if [ -n "$unformatted" ]; then
   echo "Archivos sin formato:"
@@ -173,8 +191,10 @@ go test -race ./...
     # Base64 evita que PowerShell 5.1 rompa comillas dobles y $ al invocar sh -c.
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($script))
     $mountRoot = $root -replace '\\', '/'
+    $sourceMount = @()
+    if ($source) { $sourceMount = @('-v', (($source -replace '\\', '/') + ':/fuente.tar:ro')) }
     $global:LASTEXITCODE = 0
-    $out = & docker run --rm `
+    $out = & docker run --rm @sourceMount `
       --label heraldmesh=true `
       -v "${mountRoot}:/src:ro" `
       -v "${modVol}:/go/pkg/mod" `
@@ -210,6 +230,7 @@ $panelJob = Start-Job -Name 'panel' -ArgumentList $RepoRoot, (Join-Path $LogsDir
   param($root, $logFile)
   $ErrorActionPreference = 'Continue'
   $utf8 = New-Object System.Text.UTF8Encoding($false)
+  try { [Console]::OutputEncoding = $utf8 } catch { Write-Verbose 'sin consola' }
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $webDir = Join-Path $root 'web'
   $status = 'ok'
@@ -261,6 +282,7 @@ $workerJob = Start-Job -Name 'worker' -ArgumentList $RepoRoot, (Join-Path $LogsD
   param($root, $logFile)
   $ErrorActionPreference = 'Continue'
   $utf8 = New-Object System.Text.UTF8Encoding($false)
+  try { [Console]::OutputEncoding = $utf8 } catch { Write-Verbose 'sin consola' }
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $status = 'ok'
   $errMsg = $null
@@ -320,7 +342,8 @@ foreach ($job in $parallelJobs) {
   if ($null -eq $res) {
     $results += New-NotRunResult -Name $job.Name -Reason 'El trabajo no devolvió resultado.'
   } else {
-    $results += $res
+    # Start-Job añade propiedades propias (RunspaceId...) que no forman parte del informe.
+    $results += $res | Select-Object name, status, duration_seconds, log, error
   }
 }
 
@@ -387,6 +410,24 @@ if (-not $parallelFailed) {
   [System.IO.File]::WriteAllText($acceptanceLog, $acceptanceResult.error + "`n", $Utf8NoBom)
 }
 $results += $acceptanceResult
+
+# Panel, Worker y aceptación leen la carpeta: si cambió durante la ejecución, no se probó ese commit.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$global:LASTEXITCODE = 0
+$headAfter = (& git -C $RepoRoot rev-parse HEAD 2>&1) -join "`n"
+$headCode = $LASTEXITCODE
+$statusAfter = (& git -C $RepoRoot status --porcelain 2>&1) -join "`n"
+$statusCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($headCode -ne 0 -or $statusCode -ne 0 -or $headAfter.Trim() -ne $commit -or (-not $isDirty -and $statusAfter.Trim())) {
+  Write-Warning "El commit o los archivos cambiaron durante la verificación: $statusAfter"
+  $isDirty = $true
+  foreach ($r in $results) {
+    if ($r.status -eq 'ok') { $r.status = 'failed'; $r.error = 'El commit o los archivos cambiaron durante la verificación.' }
+  }
+}
+if ($goSource -and (Test-Path $goSource)) { Remove-Item -Force $goSource }
 
 Write-Report -Commit $commit -ImageId $imageId -Dirty $isDirty -Results $results
 Write-SummaryAndExit -Commit $commit -Results $results
