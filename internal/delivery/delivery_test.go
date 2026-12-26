@@ -1017,6 +1017,7 @@ func TestQueriesAndNoSecretsInLogs_P8_G2_E9(t *testing.T) {
 		})
 
 		// Logs sin secretos ni título ni mensaje (G2).
+		synctest.Wait()
 		logs := logBuf.String()
 		for _, forbidden := range []string{"SecretBotTokenAAA", "TituloPrivadoXYZ", "MensajePrivadoXYZ", "k-log"} {
 			if strings.Contains(logs, forbidden) {

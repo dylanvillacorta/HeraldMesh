@@ -419,42 +419,47 @@ func TestQA2_3_PanicInHandlerReleasesLock(t *testing.T) {
 		}
 		synctest.Wait()
 
-		ops := map[string]func(){
-			"HandleMsgPut nuevo": func() {
+		// En orden: cada paso cambia algo del registro que dejó el anterior.
+		ops := []struct {
+			name string
+			run  func()
+		}{
+			{"HandleMsgPut nuevo", func() {
 				eng.HandleMsgPut("n2", MsgPutRequest{Message: pendingMsg(fix, "panic-nuevo", "n2", now, fix.dest1ID)})
-			},
-			"HandleMsgPut existente": func() {
+			}},
+			{"HandleMsgPut existente", func() {
 				m := copyMsg.Clone()
 				m.Turn = 1
 				eng.HandleMsgPut("n2", MsgPutRequest{Message: m})
-			},
-			"HandleMsgLease": func() {
+			}},
+			{"HandleMsgLease", func() {
 				eng.HandleMsgLease("n2", MsgLeaseRequest{Items: []MsgLeaseItem{{ID: copyMsg.ID, Turn: 7}}})
-			},
-			"HandleMsgDone": func() {
+			}},
+			{"HandleMsgDone", func() {
 				done := withStatus(copyMsg, 9, model.DeliverySent, "")
 				eng.HandleMsgDone("n2", MsgDoneRequest{ID: done.ID, Turn: 9, Deliveries: done.Deliveries[:1]})
-			},
-			"RetryMessage": func() { _, _ = eng.RetryMessage(failed.ID) },
-			"AcceptAndWait": func() {
+			}},
+			{"RetryMessage", func() { _, _ = eng.RetryMessage(failed.ID) }},
+			{"AcceptAndWait", func() {
 				eng.AcceptAndWait(context.Background(), AcceptInput{TokenID: fix.tokenID, IdempotencyKey: "panic-acepta", Message: "M", Category: "solo1"})
-			},
+			}},
 		}
-		for name, op := range ops {
+		for _, op := range ops {
 			ps.armed.Store(true)
 			func() {
 				defer func() {
 					if recover() == nil {
-						t.Errorf("%s: la prueba esperaba un panic", name)
+						t.Errorf("%s: la prueba esperaba un panic", op.name)
 					}
 				}()
-				op()
+				op.run()
 			}()
 			ps.armed.Store(false)
 			if !eng.mu.TryLock() {
-				t.Fatalf("%s: el panic dejó tomado el candado del motor", name)
+				t.Fatalf("%s: el panic dejó tomado el candado del motor", op.name)
 			}
 			eng.mu.Unlock()
+			synctest.Wait()
 		}
 	})
 }
@@ -1513,7 +1518,16 @@ func TestQA2_RetryDuringHandoffSurvives_L13(t *testing.T) {
 		fix := makeFixture(nodes)
 		net := newSimNet(nodes)
 		net.delay = 900 * time.Millisecond
-		sent := map[string]*fakeSender{"n1": newFakeSender(nil), "n2": newFakeSender(nil)}
+		// El destino reintentado falla dos veces más: sigue pendiente cuando los nodos se
+		// cuentan lo que saben.
+		var tries atomic.Int64
+		flaky := func(ctx context.Context, req channel.Request) error {
+			if req.Destination.Name == "TG1" && tries.Add(1) <= 2 {
+				return &channel.SendError{Kind: channel.ErrorTemporary, Message: "503"}
+			}
+			return nil
+		}
+		sent := map[string]*fakeSender{"n1": newFakeSender(flaky), "n2": newFakeSender(flaky)}
 		engines := map[string]*Engine{}
 		for _, id := range nodes {
 			engines[id] = startEngine(t, Options{SelfNodeID: id, State: fix.state, Store: newMemStore(), Peers: net.peersFor(id), Sender: sent[id]})
@@ -1659,4 +1673,137 @@ func TestQA2_ReenabledNodeFailsOver_L5_N16(t *testing.T) {
 			t.Fatalf("L5: al volver a habilitarse debía relevar; envíos %d", sender.count())
 		}
 	})
+}
+
+// L9: lo que se supo por otro nodo mientras se cedía no iba en el mensaje cedido, así que
+// se le cuenta a quien lo aceptó antes de que lo repita.
+func TestQA2_ResultLearnedDuringHandoffIsForwarded_L9(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fix := makeFixture([]string{"n1", "n2", "n3"})
+		setNodeEnabled(t, fix.state, "n1", false)
+		spy := newSpyPeers([]string{"n2", "n3"})
+		spy.onPut = func(ctx context.Context, target string, req MsgPutRequest) (MsgPutResponse, error) {
+			if req.Message.Turn == 0 {
+				return MsgPutResponse{}, errors.New("sin conexión") // el aviso directo se pierde
+			}
+			time.Sleep(2 * time.Second)
+			return MsgPutResponse{Stored: true}, nil
+		}
+		var mu sync.Mutex
+		told := map[string]int{}
+		spy.onDone = func(ctx context.Context, target string, req MsgDoneRequest) (MsgDoneResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			told[target] = max(told[target], countSent(req.Deliveries))
+			return MsgDoneResponse{}, nil
+		}
+		eng := startEngine(t, Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Peers: spy, Sender: newFakeSender(nil)})
+		m := pendingMsg(fix, "aprendido", "n1", time.Now().UTC(), fix.dest1ID, fix.dest2ID)
+		plant(eng, m)
+		time.Sleep(time.Second)
+		done := withStatus(m, 0, model.DeliverySent, "")
+		eng.HandleMsgDone("n3", MsgDoneRequest{ID: m.ID, Deliveries: done.Deliveries[:1]})
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if got := mustGet(t, eng, m.ID); got.Owner != "n2" || told["n2"] != 1 {
+			t.Fatalf("L9: dueño %s; avisos %v", got.Owner, told)
+		}
+	})
+}
+
+// N16: que nadie aceptara una vez no es para siempre. Al volver a deshabilitarse con otro
+// nodo disponible, el mensaje se cede.
+func TestQA2_DisabledAgainOffersAgain_N16(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fix := makeFixture([]string{"n1", "n2"})
+		setNodeEnabled(t, fix.state, "n1", false)
+		spy := newSpyPeers([]string{"n2"})
+		var accepts atomic.Bool
+		spy.onPut = func(ctx context.Context, target string, req MsgPutRequest) (MsgPutResponse, error) {
+			if !accepts.Load() {
+				return MsgPutResponse{}, &PeerError{Code: PeerErrFull}
+			}
+			return MsgPutResponse{Stored: true}, nil
+		}
+		sender := newFakeSender(nil)
+		eng := startEngine(t, Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Peers: spy, Sender: sender})
+		m := pendingMsg(fix, "otra-vez", "n1", time.Now().UTC(), fix.dest1ID)
+		m.Deliveries[0].NextAt = model.FormatTime(time.Now().Add(time.Hour))
+		plant(eng, m)
+		time.Sleep(time.Minute)
+		if got := mustGet(t, eng, m.ID); got.Owner != "n1" {
+			t.Fatalf("N16: nadie lo aceptó y figura de %s", got.Owner)
+		}
+		setNodeEnabled(t, fix.state, "n1", true)
+		accepts.Store(true)
+		time.Sleep(time.Minute)
+		setNodeEnabled(t, fix.state, "n1", false)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := mustGet(t, eng, m.ID); got.Owner != "n2" || got.Turn != 1 || sender.count() != 0 {
+			t.Fatalf("N16: dueño %s, turno %d, envíos %d", got.Owner, got.Turn, sender.count())
+		}
+	})
+}
+
+// L4: lo que el otro nodo dice no conocer se le vuelve a copiar aunque ya lo confirmara.
+func TestQA2_UnknownInLeaseIsCopiedAgain_L4(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fix := makeFixture([]string{"n1", "n2"})
+		spy := newSpyPeers([]string{"n2"})
+		var known atomic.Bool
+		var copies atomic.Int64
+		spy.onPut = func(ctx context.Context, target string, req MsgPutRequest) (MsgPutResponse, error) {
+			copies.Add(1)
+			known.Store(true)
+			return MsgPutResponse{Stored: true}, nil
+		}
+		spy.onLease = func(ctx context.Context, target string, req MsgLeaseRequest) (MsgLeaseResponse, error) {
+			var resp MsgLeaseResponse
+			if !known.Load() {
+				for _, it := range req.Items {
+					resp.Unknown = append(resp.Unknown, it.ID)
+				}
+			}
+			return resp, nil
+		}
+		eng := startEngine(t, Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Peers: spy, Sender: newFakeSender(nil)})
+		m := pendingMsg(fix, "olvidado", "n1", time.Now().UTC(), fix.dest1ID)
+		m.Deliveries[0].NextAt = model.FormatTime(time.Now().Add(time.Hour))
+		plant(eng, m)
+		time.Sleep(25 * time.Second)
+		synctest.Wait()
+		if n := copies.Load(); n != 1 {
+			t.Fatalf("L2: una copia confirmada no se repite; copias %d", n)
+		}
+		known.Store(false) // n2 se reinicia y pierde lo que tenía en memoria
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if n := copies.Load(); n != 2 {
+			t.Fatalf("L4: debía copiarlo otra vez; copias %d", n)
+		}
+	})
+}
+
+// L4 y L10: un estado pendiente suelto no trae el mensaje entero, así que sigue siendo del
+// turno anterior hasta que llegue el msg_put. Los terminados sí toman su turno.
+func TestQA2_LoosePendingKeepsItsTurn_L4_L10(t *testing.T) {
+	local := []model.Delivery{
+		{DestinationID: "a", Status: model.DeliveryPending, TriedBy: []string{}},
+		{DestinationID: "b", Status: model.DeliveryPending, TriedBy: []string{}},
+	}
+	incoming := []model.Delivery{
+		{DestinationID: "a", Status: model.DeliveryPending, Attempts: 2, TriedBy: []string{"n2"}},
+		{DestinationID: "b", Status: model.DeliveryFailed, Attempts: 1, TriedBy: []string{"n2"}},
+	}
+	loose, _ := mergeDeliveries(local, incoming, 3, false)
+	if loose[0].Turn != 0 || loose[1].Turn != 3 || loose[1].Status != model.DeliveryFailed {
+		t.Fatalf("estados sueltos: %+v", loose)
+	}
+	full, _ := mergeDeliveries(local, incoming, 3, true)
+	if full[0].Turn != 3 || full[0].Attempts != 2 || full[1].Turn != 3 {
+		t.Fatalf("mensaje entero: %+v", full)
+	}
 }
