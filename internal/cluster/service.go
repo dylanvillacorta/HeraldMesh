@@ -135,6 +135,11 @@ type Cluster struct {
 	// rotMu serializa operaciones de rotación, retiro, adopción y readmisión (N12).
 	rotMu sync.Mutex
 
+	// inviteMu separa el alta de un nodo con su código y el borrado de un nodo con la anulación de sus
+	// invitaciones (N9): si se cruzaran, un join empezado antes del retiro devolvería al nodo retirado
+	// la clave nueva. Se toma después de rotMu y antes de mu, nunca durante una petición de red.
+	inviteMu sync.Mutex
+
 	mu               sync.RWMutex
 	privKey          []byte
 	peers            map[string]*peerState
@@ -494,6 +499,13 @@ func (c *Cluster) recordKeyPersistErr(err error) {
 }
 
 func (c *Cluster) applyRemoteRecords(records []model.Record) (accepted []model.Record, localWinners []model.Record, persistErr error) {
+	c.inviteMu.Lock()
+	defer c.inviteMu.Unlock()
+	return c.applyRemoteRecordsLocked(records)
+}
+
+// applyRemoteRecordsLocked exige inviteMu.
+func (c *Cluster) applyRemoteRecordsLocked(records []model.Record) (accepted []model.Record, localWinners []model.Record, persistErr error) {
 	if len(records) == 0 {
 		return nil, nil, nil
 	}
@@ -510,6 +522,9 @@ func (c *Cluster) applyRemoteRecords(records []model.Record) (accepted []model.R
 			c.dropRemovedPeersLocked()
 		}
 		c.mu.Unlock()
+		if r.Deleted {
+			c.cancelInvitesLocked(r.ID)
+		}
 	}
 	if persistErr != nil {
 		c.mu.Lock()
