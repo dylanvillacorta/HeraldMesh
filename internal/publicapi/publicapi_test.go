@@ -3,6 +3,7 @@ package publicapi
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -671,5 +672,42 @@ func TestLogsHaveNoSecrets(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("falta %q en el registro: %s", want, logs)
 		}
+	}
+}
+
+// M2: un cuerpo cortado o comprimido es 400 y nunca llega al motor, aunque su comienzo sea válido.
+func TestNotifyBrokenBodies(t *testing.T) {
+	f := newFixture(t)
+	srv := httptest.NewServer(f.handler)
+	defer srv.Close()
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write([]byte(okBody))
+	_ = zw.Close()
+
+	for name, tc := range map[string]struct{ headers, body string }{
+		"cortado":               {fmt.Sprintf("Content-Length: %d\r\n", len(okBody)+20), okBody},
+		"fragmentado y cortado": {"Transfer-Encoding: chunked\r\n", fmt.Sprintf("%x\r\n%s\r\n", len(okBody), okBody)},
+		"comprimido":            {fmt.Sprintf("Content-Encoding: gzip\r\nContent-Length: %d\r\n", gz.Len()), gz.String()},
+	} {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintf(conn, "POST /notify HTTP/1.1\r\nHost: n\r\nAuthorization: Bearer %s\r\n%s\r\n%s", f.token, tc.headers, tc.body)
+		_ = conn.(*net.TCPConn).CloseWrite()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = conn.Close()
+		if resp.StatusCode != 400 || !strings.Contains(string(body), `"invalid_json"`) {
+			t.Errorf("%s: %d %s", name, resp.StatusCode, body)
+		}
+	}
+	if n := len(f.engine.seen()); n != 0 {
+		t.Errorf("el motor recibió %d mensajes", n)
 	}
 }

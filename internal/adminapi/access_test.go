@@ -416,3 +416,48 @@ func TestSessionOfDeletedAdmin(t *testing.T) {
 	n.do("POST", "/api/login", object{"username": testUser, "password": testPassword}, noSession).
 		wantError(http.StatusUnauthorized, "invalid_credentials", "")
 }
+
+// Un administrador borrado desde otro nodo pierde todas sus sesiones en el acto: las abiertas y las
+// que solo están en SQLite tras un reinicio.
+func TestSessionOfAdminDeletedElsewhere(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "n1")
+	first := n.cookie
+	n.login()
+	st := n.rt().State
+	admin, _ := st.Snapshot().AdminByUsername(testUser)
+	remote := admin.Record.Clone()
+	remote.Version, remote.NodeID, remote.Deleted = remote.Version+1, "n2", true
+	remote.Lineage = model.AppendLineage(remote.Lineage, model.LineageEntry{Version: remote.Version, NodeID: "n2"})
+	remote = must(model.SanitizeTombstone(remote))
+	if _, _, _, err := st.ApplyRemote([]model.Record{remote}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		for _, cookie := range []string{first, n.cookie} {
+			t.Log(when)
+			n.do("GET", "/api/session", nil, withCookie(cookie)).wantError(http.StatusUnauthorized, "unauthorized", "")
+			n.do("POST", "/api/clients", object{"name": "Intruso"}, withCookie(cookie)).wantError(http.StatusUnauthorized, "unauthorized", "")
+		}
+	}
+	check("en caliente")
+	n.serve()
+	check("tras reiniciar")
+	if len(st.Snapshot().Clients()) != 0 {
+		t.Error("una sesión sin administrador cambió la configuración")
+	}
+}
+
+// Una cookie puesta de antemano en el navegador nunca se convierte en sesión.
+func TestSessionFixation_P3(t *testing.T) {
+	t.Parallel()
+	n := startNode(t, "n1")
+	planted := strings.Repeat("A", 43)
+	res := n.do("POST", "/api/login", object{"username": testUser, "password": testPassword}, withCookie(planted)).want(http.StatusOK)
+	n.addSecrets(res.sessionCookie().Value)
+	if res.sessionCookie().Value == planted {
+		t.Error("el inicio de sesión conserva el ID que traía el navegador")
+	}
+	n.do("GET", "/api/session", nil, withCookie(planted)).wantError(http.StatusUnauthorized, "unauthorized", "")
+}
