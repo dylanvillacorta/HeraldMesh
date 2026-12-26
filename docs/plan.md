@@ -4,7 +4,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | H0 | Esqueleto: módulo Go, comandos vacíos, `web/embed.go`, CI | raíz, `cmd/`, `web/embed.go`, `.github/` | — | completada |
 | H1 | Modelo, claves, almacenamiento y configuración en memoria | `internal/model`, `keyring`, `store`, `state` | H0 | completada |
-| H2 | Panel web | `web/` salvo `embed.go` | H0 | pendiente |
+| H2 | Panel web | `web/` salvo `embed.go` | H0 | completada |
 | H3a | Laboratorio, canales falsos, aceptación y comprobación del despliegue | `test/`, `deploy/lab/` | H0 | completada |
 | H3b | Imagen, archivos y guía de despliegue, Worker y scripts | `Dockerfile`, `deploy/`, `scripts/`, `docs/despliegue.md` | H0 | pendiente |
 | H4 | Canales y entrega de mensajes | `internal/channel`, `internal/delivery` | H1 | pendiente |
