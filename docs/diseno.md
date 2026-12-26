@@ -22,7 +22,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   ignora.
 - **R8. Conflicto visible.** Hay conflicto cuando el registro perdedor no aparece en el linaje del ganador. El nodo que
   lo detecta guarda localmente tipo, ID, nombre, nodos y versiones de ambos, y un resumen de los campos descartados
-  sin secretos. El panel lo lista y permite descartarlo.
+  sin secretos. El panel lo lista y permite descartarlo. Si el linaje del ganador ya está recortado (R2) y su par más
+  antiguo es posterior al perdedor, no se puede saber: se trata como atraso, no como conflicto.
 - **R9. Guardar desde el panel.** Primero la transacción en SQLite, luego la memoria, luego `config_push`. Si el disco
   falla, la API responde error y no cambia nada.
 - **R10. Guardar desde otro nodo.** Se aplica en memoria aunque el disco falle; se reintenta la escritura y el panel
