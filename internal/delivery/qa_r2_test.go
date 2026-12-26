@@ -1809,3 +1809,57 @@ func TestQA2_LoosePendingKeepsItsTurn_L4_L10(t *testing.T) {
 		t.Fatalf("mensaje entero: %+v", full)
 	}
 }
+
+type failingLoadStore struct {
+	*memStore
+	pendingErr, keysErr error
+}
+
+func (s *failingLoadStore) LoadPendingMessages() ([]model.Message, error) {
+	if s.pendingErr != nil {
+		return nil, s.pendingErr
+	}
+	return s.memStore.LoadPendingMessages()
+}
+
+func (s *failingLoadStore) LoadRecentMessageKeys(since time.Time) ([]store.MessageKeySummary, error) {
+	if s.keysErr != nil {
+		return nil, s.keysErr
+	}
+	return s.memStore.LoadRecentMessageKeys(since)
+}
+
+// L11: sin los pendientes o sin las claves de 24 horas, el nodo repetiría o perdería
+// mensajes, así que no arranca. Cuando el disco responde, se puede volver a intentar.
+func TestQA2_StartFailsWithoutStoredMessages_L11(t *testing.T) {
+	broken := errors.New("disco ilegible")
+	for name, ms := range map[string]*failingLoadStore{
+		"pendientes": {memStore: newMemStore(), pendingErr: broken},
+		"claves":     {memStore: newMemStore(), keysErr: broken},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fix := makeFixture([]string{"n1"})
+				ms.EnqueueMessage(pendingMsg(fix, "guardado", "n1", time.Now().UTC(), fix.dest1ID))
+				sender := newFakeSender(nil)
+				eng := New(Options{SelfNodeID: "n1", State: fix.state, Store: ms, Sender: sender})
+				defer func() { _ = eng.Shutdown(context.Background()) }()
+				if err := eng.Start(context.Background()); !errors.Is(err, broken) {
+					t.Fatalf("Start devolvió %v", err)
+				}
+				synctest.Wait()
+				if sender.count() != 0 {
+					t.Fatal("un motor que no arrancó no envía")
+				}
+				ms.pendingErr, ms.keysErr = nil, nil
+				if err := eng.Start(context.Background()); err != nil {
+					t.Fatalf("segundo intento: %v", err)
+				}
+				synctest.Wait()
+				if sender.count() != 1 {
+					t.Fatalf("envíos tras arrancar: %d", sender.count())
+				}
+			})
+		})
+	}
+}

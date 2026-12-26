@@ -1,11 +1,8 @@
 package delivery
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -18,15 +15,6 @@ import (
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
 	"github.com/dylanvillacorta/heraldmesh/internal/store"
 )
-
-type failingRecentKeysStore struct {
-	*memStore
-	err error
-}
-
-func (s *failingRecentKeysStore) LoadRecentMessageKeys(since time.Time) ([]store.MessageKeySummary, error) {
-	return nil, s.err
-}
 
 // Hallazgo 1: un destino colgado con >20 mensajes no debe bloquear el bucle de planificación.
 func TestQA_1_HungDestDoesNotBlockLoop(t *testing.T) {
@@ -867,26 +855,5 @@ func TestQA_23_WaitersCleanedUpOnTimeoutOrCancel(t *testing.T) {
 			t.Fatalf("waiters huérfanos tras timeout/cancel: %d", nWaiters)
 		}
 		_ = eng.Shutdown(context.Background())
-	})
-}
-
-// Hallazgo 24: el error de LoadRecentMessageKeys debe registrarse en el log.
-func TestQA_24_LoadRecentMessageKeysErrorLogged(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var buf bytes.Buffer
-		logger := slog.New(slog.NewJSONHandler(&buf, nil))
-		fix := makeFixture([]string{"n1"})
-		eng := New(Options{
-			SelfNodeID: "n1",
-			State:      fix.state,
-			Store:      &failingRecentKeysStore{memStore: newMemStore(), err: errors.New("boom-keys")},
-			Sender:     newFakeSender(nil),
-			Logger:     logger,
-		})
-		_ = eng.Start(context.Background())
-		_ = eng.Shutdown(context.Background())
-		if !strings.Contains(buf.String(), "boom-keys") {
-			t.Fatalf("error de LoadRecentMessageKeys no se registró en el log: %q", buf.String())
-		}
 	})
 }

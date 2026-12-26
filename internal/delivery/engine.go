@@ -1071,7 +1071,8 @@ func (e *Engine) releaseWaitersLocked(rec *msgRecord, peers []string) {
 }
 
 // Start carga pendientes y claves recientes desde SQLite, consulta msg_state a
-// los pares (L11) y arranca el bucle de planificación.
+// los pares (L11) y arranca el bucle de planificación. Si no puede cargarlos devuelve el
+// error: sin ellos, el nodo dejaría mensajes sin enviar y repetiría los ya enviados.
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
 	if e.started {
@@ -1085,11 +1086,11 @@ func (e *Engine) Start(ctx context.Context) error {
 		now := e.now().UTC()
 		pending, err := e.store.LoadPendingMessages()
 		if err != nil {
-			e.logger.Error("error cargando mensajes pendientes", "error", err.Error())
+			return e.startFailed("cargar mensajes pendientes", err)
 		}
 		keys, err := e.store.LoadRecentMessageKeys(now.Add(-e.cfg.MessageTTL))
 		if err != nil {
-			e.logger.Error("error cargando claves recientes", "error", err.Error())
+			return e.startFailed("cargar claves recientes", err)
 		}
 		// L11: consultar msg_state a los demás con plazo de 3s antes de reenviar.
 		if ids := e.loadStored(pending, keys, now); len(ids) > 0 {
@@ -1113,6 +1114,14 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.wg.Add(1)
 	go e.loop()
 	return nil
+}
+
+// startFailed deja que se pueda volver a intentar el arranque.
+func (e *Engine) startFailed(what string, err error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.started = false
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // loadStored pone en memoria lo leído de SQLite y devuelve los ID pendientes.
