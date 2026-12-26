@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/dylanvillacorta/heraldmesh/internal/keyring"
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
+	"github.com/dylanvillacorta/heraldmesh/internal/state"
 )
 
 // CreateInvite genera una invitación de un solo uso válida por 15 minutos (N1, N2, N3, N7).
@@ -228,6 +230,14 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	if c.store != nil && c.store.IsReadOnly() {
 		return RejoinResult{}, ErrReadOnly
 	}
+	// N14: comprobarlo antes de unirse, para no gastar una invitación que no se podría aprovechar.
+	c.rotMu.Lock()
+	err := c.ensureReencryptedLocked()
+	c.rotMu.Unlock()
+	if err != nil {
+		return RejoinResult{}, err
+	}
+
 	_, pub, err := derivePubFromPriv(c.privKey)
 	if err != nil {
 		return RejoinResult{}, err
@@ -239,65 +249,9 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	if jr.NodeID != c.nodeID {
 		return RejoinResult{}, fmt.Errorf("%w: el código es para el nodo %s, no para %s", ErrInvalidInvite, jr.NodeID, c.nodeID)
 	}
-
-	// Adoptar SIEMPRE la clave recibida (incluso si nuestra época local era mayor, N8).
-	c.rotMu.Lock()
-	now := c.now().UTC()
-	prevKey := c.kr.CurrentKey()
-	if c.keyPath != "" {
-		candKR, kErr := keyring.New(jr.Epoch, jr.RotatedBy, jr.Key, prevKey)
-		if kErr != nil {
-			c.rotMu.Unlock()
-			return RejoinResult{}, fmt.Errorf("preparar llavero de readmisión: %w", kErr)
-		}
-		candKR.SetPreviousAdoptedAt(now)
-		if sErr := candKR.SaveFile(c.keyPath); sErr != nil {
-			c.rotMu.Unlock()
-			return RejoinResult{}, fmt.Errorf("guardar cluster.key en readmisión: %w", sErr)
-		}
+	if err := c.adoptJoinedKey(jr); err != nil {
+		return RejoinResult{}, err
 	}
-	if err := c.kr.ForceRotateAt(jr.Epoch, jr.RotatedBy, jr.Key, now); err != nil {
-		c.rotMu.Unlock()
-		return RejoinResult{}, fmt.Errorf("adoptar clave en readmisión: %w", err)
-	}
-	c.mu.Lock()
-	if c.rotation != nil && c.rotation.cancel != nil {
-		c.rotation.cancel()
-	}
-	c.rotation = nil
-	c.pendingKeySave = false
-	c.keyPersistErr = ""
-	c.removed = false
-	for _, ps := range c.peers {
-		ps.rejoinRequired = false
-	}
-	c.mu.Unlock()
-
-	if c.store != nil && !c.store.IsReadOnly() {
-		c.store.SetKeyring(c.kr)
-		if _, err := c.store.ReencryptAll(); err != nil {
-			c.mu.Lock()
-			c.pendingReencrypt = true
-			c.reencryptErr = err.Error()
-			c.mu.Unlock()
-			c.logger.Warn("recifrado tras readmisión falló; se reintentará", "error", err.Error())
-		} else {
-			c.mu.Lock()
-			c.pendingReencrypt = false
-			c.reencryptErr = ""
-			c.mu.Unlock()
-		}
-		// Si no queda nada cifrado con la clave obsoleta, limpiarla para no aceptarla en key_rotate.
-		if needs, nErr := c.store.NeedsReencrypt(); nErr == nil && !needs {
-			c.forceClearPreviousKeyLocked()
-		}
-	} else {
-		c.forceClearPreviousKeyLocked()
-	}
-	c.rotMu.Unlock()
-
-	// Fusionar registros recibidos con R4/R5.
-	c.applyRemoteRecords(jr.Records)
 
 	// N6: pedir digest de inmediato.
 	c.wg.Add(1)
@@ -312,6 +266,64 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 		ids = append(ids, nv.Record.ID)
 	}
 	return RejoinResult{NodeID: c.nodeID, Nodes: ids}, nil
+}
+
+// adoptJoinedKey adopta SIEMPRE la clave recibida al volver a unirse (incluso si la época
+// local era mayor, N8), fusiona los registros con R4 y R5 y aplica N13 y N14 como en key_rotate.
+func (c *Cluster) adoptJoinedKey(jr JoinClientResult) error {
+	c.rotMu.Lock()
+	defer c.rotMu.Unlock()
+
+	// N14: entre la comprobación previa y esta pudo llegar otra clave u otro fallo de disco.
+	if err := c.ensureReencryptedLocked(); err != nil {
+		return err
+	}
+	mustRerotate := c.receivedByRetired(jr.Records)
+	now := c.now().UTC()
+	if c.keyPath != "" {
+		candKR, err := keyring.New(jr.Epoch, jr.RotatedBy, jr.Key, c.kr.CurrentKey())
+		if err != nil {
+			return fmt.Errorf("preparar llavero de readmisión: %w", err)
+		}
+		candKR.SetPreviousAdoptedAt(now)
+		if err := candKR.SaveFile(c.keyPath); err != nil {
+			// El archivo pudo quedar con cualquiera de los dos contenidos: se vuelve a escribir el vigente.
+			c.recordKeyPersistErr(err)
+			return fmt.Errorf("guardar cluster.key en readmisión: %w", err)
+		}
+	}
+	if err := c.kr.ForceRotateAt(jr.Epoch, jr.RotatedBy, jr.Key, now); err != nil {
+		return fmt.Errorf("adoptar clave en readmisión: %w", err)
+	}
+	c.mu.Lock()
+	if c.rotation != nil && c.rotation.cancel != nil {
+		c.rotation.cancel()
+	}
+	c.rotation = nil
+	if mustRerotate {
+		c.rotation = supersededRotation(nil, jr.Epoch, c.nodeID, true)
+	}
+	c.pendingRerotate = mustRerotate
+	c.pendingKeySave = false
+	c.keyPersistErr = ""
+	c.removed = false
+	for _, ps := range c.peers {
+		ps.rejoinRequired = false
+	}
+	c.mu.Unlock()
+
+	c.tryReencrypt()
+	c.applyRemoteRecords(jr.Records)
+
+	if mustRerotate {
+		// N13: un nodo retirado aquí mientras estábamos aislados tiene la clave recién adoptada.
+		c.rerotateLocked()
+		return nil
+	}
+	// La clave obsoleta no es la anterior del clúster: si no queda nada cifrado con ella, no se
+	// conserva, para no aceptarla en key_rotate.
+	c.clearPreviousKeyIfReencryptedLocked()
+	return nil
 }
 
 // RemoveNode retira otro nodo, genera una clave nueva con época + 1 y la reparte
@@ -338,7 +350,7 @@ func (c *Cluster) RemoveNode(ctx context.Context, targetID string) (RotationStat
 		return RotationStatus{}, ErrNodeNotFound
 	}
 
-	status, oldKeyID, oldKey, nodeRec, err := c.initiateRotationLocked(targetID, true, nil)
+	status, oldKeyID, oldKey, nodeRec, err := c.initiateRotationLocked(targetID)
 	c.rotMu.Unlock()
 	if err != nil {
 		return RotationStatus{}, err
@@ -354,16 +366,12 @@ func (c *Cluster) RemoveNode(ctx context.Context, targetID string) (RotationStat
 	return status, nil
 }
 
-func (c *Cluster) initiateRotationLocked(removedNode string, deleteNode bool, carryPeerKeys map[string]peerKeyInfo) (RotationStatus, string, []byte, *model.Record, error) {
-	// N14: no iniciar otra rotación mientras queden datos cifrados con la clave anterior.
-	if c.store != nil && !c.store.IsReadOnly() {
-		needs, err := c.store.NeedsReencrypt()
-		if err != nil {
-			return RotationStatus{}, "", nil, nil, fmt.Errorf("comprobar recifrado pendiente: %w", err)
-		}
-		if needs {
-			return RotationStatus{}, "", nil, nil, ErrReencryptPending
-		}
+// initiateRotationLocked genera la clave siguiente y empieza a repartirla. Con removedNode vacío no
+// borra a nadie: es la segunda rotación de N13, cuya marca de borrado ya existe.
+func (c *Cluster) initiateRotationLocked(removedNode string) (RotationStatus, string, []byte, *model.Record, error) {
+	// N14: la clave anterior se va a descartar; antes hay que recifrar lo que aún dependa de ella.
+	if err := c.ensureReencryptedLocked(); err != nil {
+		return RotationStatus{}, "", nil, nil, err
 	}
 
 	newKey, err := keyring.GenerateClusterKey()
@@ -371,6 +379,7 @@ func (c *Cluster) initiateRotationLocked(removedNode string, deleteNode bool, ca
 		return RotationStatus{}, "", nil, nil, err
 	}
 	oldEpoch, _, oldKey := c.kr.Snapshot()
+	olderKey := c.kr.PreviousKey()
 	oldKeyID := keyring.KeyID(oldKey)
 	newEpoch := oldEpoch + 1
 	now := c.now().UTC()
@@ -383,12 +392,22 @@ func (c *Cluster) initiateRotationLocked(removedNode string, deleteNode bool, ca
 		}
 		candKR.SetPreviousAdoptedAt(now)
 		if err := candKR.SaveFile(c.keyPath); err != nil {
+			// El archivo pudo quedar con cualquiera de los dos contenidos: se vuelve a escribir el vigente.
+			c.recordKeyPersistErr(err)
 			return RotationStatus{}, "", nil, nil, fmt.Errorf("guardar cluster.key antes de rotar: %w", err)
+		}
+	}
+	revertKeyFile := func() {
+		if c.keyPath == "" {
+			return
+		}
+		if err := c.kr.SaveFile(c.keyPath); err != nil {
+			c.recordKeyPersistErr(err)
 		}
 	}
 
 	var deletedRec *model.Record
-	if deleteNode && removedNode != "" {
+	if removedNode != "" {
 		rec, err := c.state.EditLocal(model.KindNode, removedNode, func(cur model.Record) (any, bool, error) {
 			var d model.NodeData
 			if err := json.Unmarshal(cur.Data, &d); err != nil {
@@ -397,87 +416,140 @@ func (c *Cluster) initiateRotationLocked(removedNode string, deleteNode bool, ca
 			return d, true, nil
 		})
 		if err != nil {
-			// Revertir cluster.key si no se pudo marcar el nodo como borrado.
-			if c.keyPath != "" {
-				_ = c.kr.SaveFile(c.keyPath)
-			}
+			revertKeyFile()
 			return RotationStatus{}, "", nil, nil, err
 		}
 		deletedRec = &rec
 	}
 
 	// Confirmar la clave nueva en memoria (la anterior se conserva N14: 3 minutos y para repartir key_rotate).
-	if _, err := c.kr.RotateAt(newEpoch, c.nodeID, newKey, now); err != nil {
-		if c.keyPath != "" {
-			_ = c.kr.SaveFile(c.keyPath)
-		}
-		return RotationStatus{}, "", nil, nil, fmt.Errorf("rotar llavero: %w", err)
+	if ok, err := c.kr.RotateAt(newEpoch, c.nodeID, newKey, now); err != nil || !ok {
+		revertKeyFile()
+		return RotationStatus{}, "", nil, nil, fmt.Errorf("rotar llavero a la época %d: %w", newEpoch, errors.Join(err, errRotationNotAdopted))
 	}
 	c.mu.Lock()
 	c.pendingKeySave = false
 	c.keyPersistErr = ""
-	prevRot := c.rotation
+	c.pendingRerotate = false
 	c.mu.Unlock()
 
 	// N14: si falla el recifrado, la rotación sigue y el recifrado se reintenta.
 	c.tryReencrypt()
 
-	peers := c.activePeers()
-	pending := make(map[string]bool, len(peers))
-	peerKeys := make(map[string]peerKeyInfo, len(peers))
-	for _, p := range peers {
-		pid := p.Record.ID
-		pending[pid] = true
-		// N13: si ya había una rotación en curso y este nodo no confirmó, usar la última clave que ese nodo tiene.
-		if prevRot != nil && prevRot.pending[pid] {
-			if pk, ok := prevRot.peerKeys[pid]; ok && len(pk.key) == keyring.KeySize {
-				peerKeys[pid] = peerKeyInfo{keyID: pk.keyID, key: append([]byte(nil), pk.key...)}
-				continue
-			}
-		}
-		if carryPeerKeys != nil {
-			if pk, ok := carryPeerKeys[pid]; ok && len(pk.key) == keyring.KeySize {
-				peerKeys[pid] = peerKeyInfo{keyID: pk.keyID, key: append([]byte(nil), pk.key...)}
-				continue
-			}
-		}
-		peerKeys[pid] = peerKeyInfo{keyID: oldKeyID, key: append([]byte(nil), oldKey...)}
-	}
+	status := c.launchRotation(newEpoch, newKey, oldKey, olderKey)
+	return status, oldKeyID, oldKey, deletedRec, nil
+}
 
-	rotCtx, rotCancel := context.WithCancel(c.baseCtx())
+// launchRotation empieza a repartir newKey a los nodos vivos. knownKeys son las claves que puede
+// tener un nodo del que no se sabe nada más concreto, la más probable primero.
+func (c *Cluster) launchRotation(epoch uint64, newKey []byte, knownKeys ...[]byte) RotationStatus {
+	ctx, cancel := context.WithCancel(c.baseCtx())
+	// N13: la lista que se envía y los nodos que reciben la clave salen de la misma instantánea,
+	// y no cambian en los reintentos.
+	snap := c.state.Snapshot()
 	rot := &activeRotation{
-		epoch:       newEpoch,
+		epoch:       epoch,
 		rotatedBy:   c.nodeID,
 		newKey:      append([]byte(nil), newKey...),
-		removedNode: removedNode,
-		pending:     pending,
+		nodeRecords: nodeRecordsOf(snap),
+		pending:     make(map[string]bool),
 		failed:      make(map[string]bool),
-		peerKeys:    peerKeys,
-		cancel:      rotCancel,
+		peerKeys:    make(map[string][]peerKeyInfo),
+		cancel:      cancel,
 	}
 
 	c.mu.Lock()
-	if c.rotation != nil && c.rotation.cancel != nil {
-		c.rotation.cancel()
+	prev := c.rotation
+	for _, p := range c.activePeersOf(snap) {
+		id := p.Record.ID
+		rot.pending[id] = true
+		rot.peerKeys[id] = candidateKeys(prev, id, rot.newKey, knownKeys)
 	}
-	if len(pending) > 0 {
+	if prev != nil && prev.cancel != nil {
+		prev.cancel()
+	}
+	hasPending := len(rot.pending) > 0
+	c.rotation = nil
+	if hasPending {
 		c.rotation = rot
-	} else {
-		c.rotation = nil
 	}
 	status := c.rotationSnapshotLocked(rot)
 	c.mu.Unlock()
 
-	if len(pending) > 0 {
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			c.runRotationLoop(rotCtx, rot)
-		}()
-	} else {
-		rotCancel()
+	if !hasPending {
+		cancel()
+		return status
 	}
-	return status, oldKeyID, oldKey, deletedRec, nil
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer cancel()
+		c.runRotationLoop(ctx, rot)
+	}()
+	return status
+}
+
+// candidateKeys reúne las claves con las que se puede abrir el sobre de key_rotate para un nodo (N13).
+// A un nodo pendiente o fallido se le conserva la última que se le conocía; se añaden las demás que
+// pudo recibir después, porque una respuesta perdida o la rotación de otro nodo no dejan saberlo.
+func candidateKeys(prev *activeRotation, nodeID string, newKey []byte, known [][]byte) []peerKeyInfo {
+	var out []peerKeyInfo
+	add := func(key []byte) {
+		if len(key) != keyring.KeySize || bytes.Equal(key, newKey) {
+			return
+		}
+		id := keyring.KeyID(key)
+		for _, k := range out {
+			if k.keyID == id {
+				return
+			}
+		}
+		out = append(out, peerKeyInfo{keyID: id, key: append([]byte(nil), key...)})
+	}
+	if prev != nil && (prev.pending[nodeID] || prev.failed[nodeID]) {
+		for _, k := range prev.peerKeys[nodeID] {
+			add(k.key)
+		}
+	}
+	for _, key := range known {
+		add(key)
+	}
+	if prev != nil {
+		add(prev.newKey)
+	}
+	return out
+}
+
+// supersededRotation resume la rotación propia cuando otra clave la reemplaza. Conserva los nodos
+// que no la recibieron y las claves que se les conocen, para poder alcanzarlos en la siguiente (N13).
+// Con rerotating queda visible hasta que la segunda rotación la sustituya; sin él, el reparto pasa a
+// ser de quien ganó y solo se recuerdan los que ya habían fallado.
+func supersededRotation(prev *activeRotation, epoch uint64, nodeID string, rerotating bool) *activeRotation {
+	out := &activeRotation{
+		epoch:      epoch,
+		rotatedBy:  nodeID,
+		pending:    make(map[string]bool),
+		failed:     make(map[string]bool),
+		peerKeys:   make(map[string][]peerKeyInfo),
+		rerotating: rerotating,
+	}
+	if prev != nil {
+		out.newKey = prev.newKey
+		for id := range prev.failed {
+			out.failed[id] = true
+			out.peerKeys[id] = prev.peerKeys[id]
+		}
+		if rerotating {
+			for id := range prev.pending {
+				out.pending[id] = true
+				out.peerKeys[id] = prev.peerKeys[id]
+			}
+		}
+	}
+	if !rerotating && len(out.failed) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (c *Cluster) runRotationLoop(ctx context.Context, rot *activeRotation) {
@@ -486,37 +558,23 @@ func (c *Cluster) runRotationLoop(ctx context.Context, rot *activeRotation) {
 		c.sendRotationRound(ctx, rot)
 
 		c.mu.Lock()
-		isCurrent := c.rotation == rot && !rot.rerotating
-		stillPending := len(rot.pending)
-		if isCurrent && stillPending == 0 {
-			if len(rot.failed) == 0 {
-				c.rotation = nil
-			} else {
-				rot.removedNode = ""
-				rot.cancel = nil
-			}
-		}
-		c.mu.Unlock()
-
-		if !isCurrent || stillPending == 0 {
+		if c.rotation != rot {
+			c.mu.Unlock()
 			return
 		}
-		if !c.now().Before(deadline) {
+		expired := !c.now().Before(deadline)
+		if expired {
 			// N11: marcar los nodos que no recibieron la clave como «debe volver a unirse».
-			c.mu.Lock()
-			if c.rotation == rot {
-				for peerID := range rot.pending {
-					rot.failed[peerID] = true
-					c.peerLocked(peerID).rejoinRequired = true
-					delete(rot.pending, peerID)
-				}
-				rot.removedNode = ""
-				rot.cancel = nil
-				if len(rot.failed) == 0 {
-					c.rotation = nil
-				}
+			for peerID := range rot.pending {
+				rot.failed[peerID] = true
+				c.peerLocked(peerID).rejoinRequired = true
+				delete(rot.pending, peerID)
 			}
-			c.mu.Unlock()
+		}
+		done := len(rot.pending) == 0
+		c.settleRotationLocked()
+		c.mu.Unlock()
+		if done {
 			return
 		}
 
@@ -530,35 +588,58 @@ func (c *Cluster) runRotationLoop(ctx context.Context, rot *activeRotation) {
 	}
 }
 
-func (c *Cluster) sendRotationRound(ctx context.Context, rot *activeRotation) {
-	c.mu.RLock()
-	if c.rotation != rot {
-		c.mu.RUnlock()
+// settleRotationLocked olvida la rotación propia cuando ya no queda nadie pendiente ni fallido.
+func (c *Cluster) settleRotationLocked() {
+	rot := c.rotation
+	if rot != nil && !rot.rerotating && len(rot.pending) == 0 && len(rot.failed) == 0 {
+		c.rotation = nil
+	}
+}
+
+// dropRemovedPeersLocked quita del reparto a los nodos retirados entretanto: ya no deben recibir la
+// clave. Los demás siguen recibiendo la lista del principio, así que quien los retiró sabrá si la tienen.
+func (c *Cluster) dropRemovedPeersLocked() {
+	rot := c.rotation
+	if rot == nil {
 		return
 	}
+	snap := c.state.Snapshot()
+	for _, set := range []map[string]bool{rot.pending, rot.failed} {
+		for id := range set {
+			if _, alive := snap.NodeByID(id); !alive {
+				delete(set, id)
+				c.peerLocked(id).rejoinRequired = false
+			}
+		}
+	}
+	c.settleRotationLocked()
+}
+
+func (c *Cluster) sendRotationRound(ctx context.Context, rot *activeRotation) {
+	c.mu.Lock()
+	if c.rotation != rot {
+		c.mu.Unlock()
+		return
+	}
+	c.dropRemovedPeersLocked()
 	targets := make([]string, 0, len(rot.pending))
 	for peerID := range rot.pending {
 		targets = append(targets, peerID)
 	}
-	c.mu.RUnlock()
+	c.mu.Unlock()
 
-	if len(targets) == 0 {
-		return
-	}
-
-	nodeRecords := c.allNodeRecords()
 	var wg sync.WaitGroup
 	for _, peerID := range targets {
 		wg.Add(1)
 		go func(pid string) {
 			defer wg.Done()
-			c.sendKeyRotateToPeer(ctx, rot, pid, nodeRecords)
+			c.sendKeyRotateToPeer(ctx, rot, pid)
 		}(peerID)
 	}
 	wg.Wait()
 }
 
-func (c *Cluster) sendKeyRotateToPeer(ctx context.Context, rot *activeRotation, peerID string, nodeRecords []model.Record) {
+func (c *Cluster) sendKeyRotateToPeer(ctx context.Context, rot *activeRotation, peerID string) {
 	nv, ok := c.state.Snapshot().NodeByID(peerID)
 	if !ok || nv.Data.URL == nil || *nv.Data.URL == "" {
 		return
@@ -575,17 +656,25 @@ func (c *Cluster) sendKeyRotateToPeer(ctx context.Context, rot *activeRotation, 
 		Epoch:     rot.epoch,
 		RotatedBy: rot.rotatedBy,
 		Wrapped:   WrappedKey{Nonce: nonceB64, Data: dataB64},
-		Records:   nodeRecords,
+		Records:   rot.nodeRecords,
 	}
-	c.mu.RLock()
-	if c.rotation != rot {
-		c.mu.RUnlock()
-		return
-	}
-	pk := rot.peerKeys[peerID]
-	c.mu.RUnlock()
 
-	resp, err := c.sendToNodeWithKey(ctx, peerID, *nv.Data.URL, c.requestTimeout, true, pk.keyID, pk.key, OpKeyRotate, req)
+	var resp Response
+	err = ErrUnauthorized
+	for _, pk := range rot.peerKeys[peerID] {
+		c.mu.RLock()
+		pending := c.rotation == rot && rot.pending[peerID]
+		c.mu.RUnlock()
+		if !pending {
+			return
+		}
+		resp, err = c.sendToNodeWithKey(ctx, peerID, *nv.Data.URL, c.requestTimeout, true, pk.keyID, pk.key, OpKeyRotate, req)
+		// Un 404 puede significar que el nodo tiene otra de las claves posibles; cualquier otro
+		// fallo no depende de la clave y se deja para la siguiente ronda.
+		if !errors.Is(err, ErrUnauthorized) {
+			break
+		}
+	}
 	if err != nil || !resp.OK {
 		return
 	}
@@ -597,13 +686,10 @@ func (c *Cluster) sendKeyRotateToPeer(ctx context.Context, rot *activeRotation, 
 	// Si responde un par mayor, conoce una rotación ganadora que está por llegar.
 	if keyring.CompareRotation(out.Epoch, out.RotatedBy, rot.epoch, rot.rotatedBy) == 0 {
 		c.mu.Lock()
-		if c.rotation == rot && !rot.rerotating {
+		if c.rotation == rot {
 			delete(rot.pending, peerID)
-			delete(rot.failed, peerID)
 			c.peerLocked(peerID).rejoinRequired = false
-			if len(rot.pending) == 0 && len(rot.failed) == 0 {
-				c.rotation = nil
-			}
+			c.settleRotationLocked()
 		}
 		c.mu.Unlock()
 		// Pedir el digest de inmediato al nodo recién actualizado.
@@ -612,6 +698,102 @@ func (c *Cluster) sendKeyRotateToPeer(ctx context.Context, rot *activeRotation, 
 			defer c.wg.Done()
 			_ = c.syncDigestPeer(c.baseCtx(), pid, url)
 		}(peerID, *nv.Data.URL)
+	}
+}
+
+// receivedByRetired aplica la comprobación de N13 al adoptar una clave: indica si en la lista que la
+// acompaña figura vivo un nodo que este mismo nodo borró con una versión que gana. Ese nodo tiene la
+// clave. Se decide solo con el estado guardado, así que vale tras terminar la rotación o reiniciar.
+func (c *Cluster) receivedByRetired(records []model.Record) bool {
+	snap := c.state.Snapshot()
+	for _, rec := range records {
+		if rec.Kind != model.KindNode || rec.Deleted || rec.ID == c.nodeID {
+			continue
+		}
+		local, ok := snap.Record(model.KindNode, rec.ID)
+		if ok && local.Deleted && local.NodeID == c.nodeID && model.RecordWins(local, rec) {
+			return true
+		}
+	}
+	return false
+}
+
+// rerotateLocked intenta la segunda rotación de N13. Si no se puede todavía (disco), queda anotada y
+// el mantenimiento la repite cada 5 segundos: mientras tanto un nodo retirado tiene la clave vigente.
+func (c *Cluster) rerotateLocked() {
+	c.mu.RLock()
+	pending := c.pendingRerotate
+	c.mu.RUnlock()
+	if !pending {
+		return
+	}
+	if c.IsRemoved() {
+		c.mu.Lock()
+		c.pendingRerotate = false
+		c.rotation = nil
+		c.mu.Unlock()
+		return
+	}
+	if _, _, _, _, err := c.initiateRotationLocked(""); err != nil {
+		c.logger.Warn("no se pudo volver a rotar la clave que recibió un nodo retirado; se reintentará", "error", err.Error())
+	}
+}
+
+// restartPlan decide qué falta por hacer con la clave si el proceso arranca mientras se conserva la
+// anterior, es decir, con una rotación que quizá no terminó de repartirse (N11, N13).
+//   - resume: la rotación es propia; se vuelve a repartir la misma clave.
+//   - rerotate: un nodo retirado pudo recibirla y ya no se sabe; hace falta otra. Ocurre si la clave es
+//     de otro y aquí se retiró a alguien (el corte pudo caer antes de volver a rotar), o si la clave es
+//     propia y otro nodo retiró a alguien después: la lista del principio se perdió con el reinicio.
+func (c *Cluster) restartPlan() (resume, rerotate bool) {
+	if c.IsRemoved() || !c.kr.HasPrevious() {
+		return false, false
+	}
+	own := c.kr.RotatedBy() == c.nodeID
+	adoptedAt := c.kr.PreviousAdoptedAt()
+	snap := c.state.Snapshot()
+	for _, rec := range nodeRecordsOf(snap) {
+		if !rec.Deleted {
+			continue
+		}
+		removedHere := rec.NodeID == c.nodeID
+		if !own && removedHere {
+			return false, true
+		}
+		if own && !removedHere {
+			// Los relojes de dos nodos que se aceptan difieren como mucho en MaxClockSkew (C5).
+			at, err := model.ParseTime(rec.UpdatedAt)
+			if err != nil || adoptedAt.IsZero() || !at.Before(adoptedAt.Add(-2*MaxClockSkew)) {
+				return false, true
+			}
+		}
+	}
+	return own && len(c.activePeersOf(snap)) > 0, false
+}
+
+// resumeAfterRestart retoma la rotación que el reinicio dejó a medias. Sin esto, el nodo que rotó
+// quedaría solo con la clave nueva y los demás seguirían usando la que conoce el nodo retirado.
+func (c *Cluster) resumeAfterRestart() {
+	c.rotMu.Lock()
+	defer c.rotMu.Unlock()
+
+	resume, rerotate := c.restartPlan()
+	c.mu.Lock()
+	planned := c.resumeOnStart && c.rotation == nil
+	c.resumeOnStart = false
+	if planned && rerotate {
+		c.pendingRerotate = true
+	}
+	c.mu.Unlock()
+	if !planned {
+		return
+	}
+	switch {
+	case rerotate:
+		c.rerotateLocked()
+	case resume:
+		epoch, _, key := c.kr.Snapshot()
+		c.launchRotation(epoch, key, c.kr.PreviousKey())
 	}
 }
 
@@ -640,113 +822,19 @@ func (c *Cluster) handleKeyRotate(env Envelope, senderNode model.NodeData, body 
 
 	// N12: cada nodo ejecuta una sola rotación o adopción a la vez.
 	c.rotMu.Lock()
-	var needRerotate string
-	var carryPeerKeys map[string]peerKeyInfo
-	adopted := false
-
-	curEpoch, curRotatedBy, _ := c.kr.Snapshot()
-	if keyring.CompareRotation(req.Epoch, req.RotatedBy, curEpoch, curRotatedBy) > 0 {
-		// Intentar recifrar antes de sustituir la clave anterior (si había alguna fila aún con la más vieja).
-		if c.kr.HasPrevious() && c.store != nil && !c.store.IsReadOnly() {
-			_, _ = c.store.ReencryptAll()
-		}
-
-		// Comprobar N13: solo considerar activa una rotación propia que todavía tenga pendientes.
-		c.mu.Lock()
-		prevRot := c.rotation
-		if prevRot != nil && prevRot.cancel != nil {
-			prevRot.cancel()
-		}
-		if prevRot != nil && len(prevRot.pending) > 0 {
-			carryPeerKeys = make(map[string]peerKeyInfo, len(prevRot.pending))
-			for pid := range prevRot.pending {
-				// El emisor de esta rotación ganadora ya tiene newKey, no la clave vieja.
-				if pid == env.From {
-					continue
-				}
-				if pk, ok := prevRot.peerKeys[pid]; ok && len(pk.key) == keyring.KeySize {
-					carryPeerKeys[pid] = peerKeyInfo{keyID: pk.keyID, key: append([]byte(nil), pk.key...)}
-				}
-			}
-			if prevRot.removedNode != "" {
-				for _, rec := range req.Records {
-					if rec.Kind == model.KindNode && rec.ID == prevRot.removedNode && !rec.Deleted {
-						needRerotate = prevRot.removedNode
-						break
-					}
-				}
-			}
-		}
-		if needRerotate != "" && prevRot != nil {
-			// Mantener la rotación visible hasta que initiateRotationLocked la sustituya
-			// atómicamente, evitando una ventana falsa con rotation == nil (N13).
-			prevRot.rerotating = true
-			prevRot.cancel = nil
-		} else {
-			c.rotation = nil
-		}
-		c.mu.Unlock()
-
-		// Fusionar primero los registros de nodos recibidos en key_rotate para que
-		// cualquier nodo retirado quede borrado antes de exponer la nueva época (C5, N10, N15).
-		nodeRecs := make([]model.Record, 0, len(req.Records))
-		for _, rec := range req.Records {
-			if rec.Kind == model.KindNode {
-				nodeRecs = append(nodeRecs, rec)
-			}
-		}
-		c.applyRemoteRecords(nodeRecs)
-
-		// N14: quien recibe la rotación la adopta en memoria aunque falle cluster.key,
-		// avisa y reintenta la escritura cada 5 segundos.
-		now := c.now().UTC()
-		var rErr error
-		adopted, rErr = c.kr.RotateAt(req.Epoch, req.RotatedBy, newKey, now)
-		if rErr != nil {
-			c.mu.Lock()
-			if c.rotation == prevRot {
-				c.rotation = nil
-			}
-			c.mu.Unlock()
-			c.rotMu.Unlock()
-			c.logger.Error("no se pudo adoptar la nueva clave del clúster", "epoch", req.Epoch, "error", rErr.Error())
-			return Response{}, false
-		}
-		if c.keyPath != "" {
-			if err := c.kr.SaveFile(c.keyPath); err != nil {
-				c.recordKeyPersistErr(err)
-			} else {
-				c.mu.Lock()
-				c.pendingKeySave = false
-				c.keyPersistErr = ""
-				c.mu.Unlock()
-			}
-		}
-
-		// N14: si falla el recifrado, la rotación sigue y el recifrado se reintenta.
-		c.tryReencrypt()
-
-		// N13: si perdimos la carrera y el nodo que retiramos sigue vivo en la ganadora,
-		// volver a rotar de forma atómica bajo rotMu antes de dejar c.rotation en nil.
-		if needRerotate != "" {
-			if c.IsRemoved() {
-				c.mu.Lock()
-				if c.rotation == prevRot {
-					c.rotation = nil
-				}
-				c.mu.Unlock()
-			} else if _, _, _, _, err := c.initiateRotationLocked(needRerotate, true, carryPeerKeys); err != nil {
-				c.mu.Lock()
-				if c.rotation == prevRot {
-					c.rotation = nil
-				}
-				c.mu.Unlock()
-				c.logger.Warn("no se pudo re-rotar tras perder rotación simultánea", "target", needRerotate, "error", err.Error())
-			}
-		}
+	// C5: mientras se esperaba el turno, este nodo pudo retirar al emisor.
+	if nv, ok := c.state.Snapshot().NodeByID(env.From); !ok || nv.Data.PublicKey != senderNode.PublicKey {
+		c.rotMu.Unlock()
+		return Response{}, false
 	}
+	adopted, err := c.adoptRotationLocked(req, newKey)
 	respEpoch, respRotatedBy, _ := c.kr.Snapshot()
 	c.rotMu.Unlock()
+	if err != nil {
+		// N14: quien rota lo reintenta.
+		c.logger.Warn("key_rotate rechazado; se espera el reintento", "epoch", req.Epoch, "from", env.From, "error", err.Error())
+		return Response{OK: false, Error: errCodeKeyNotAdopted}, true
+	}
 
 	if adopted && !c.IsRemoved() {
 		// Avisar al emisor sincronizando digest con la clave nueva.
@@ -769,23 +857,152 @@ func (c *Cluster) handleKeyRotate(env Envelope, senderNode model.NodeData, body 
 	return Response{OK: true, Body: raw}, true
 }
 
+// adoptRotationLocked adopta la clave de otro nodo si su par es mayor (N12) y aplica N13 y N14.
+// Un error significa que no se adoptó y que quien rota debe reintentarlo.
+func (c *Cluster) adoptRotationLocked(req KeyRotateRequest, newKey []byte) (bool, error) {
+	curEpoch, curRotatedBy, curKey := c.kr.Snapshot()
+	if keyring.CompareRotation(req.Epoch, req.RotatedBy, curEpoch, curRotatedBy) <= 0 {
+		return false, nil
+	}
+	// N14: al adoptar se descarta la clave anterior. Si aún hay algo cifrado con ella y no se puede
+	// recifrar, no se adopta otra todavía.
+	if c.kr.HasPrevious() {
+		if err := c.ensureReencryptedLocked(); err != nil {
+			return false, err
+		}
+	}
+	mustRerotate := c.receivedByRetired(req.Records)
+
+	// Fusionar primero los registros de nodos para que cualquier nodo retirado quede borrado antes
+	// de exponer la nueva época (C5, N10, N15).
+	nodeRecs := make([]model.Record, 0, len(req.Records))
+	for _, rec := range req.Records {
+		if rec.Kind == model.KindNode {
+			nodeRecs = append(nodeRecs, rec)
+		}
+	}
+	c.applyRemoteRecords(nodeRecs)
+
+	// N14: primero cluster.key con la actual y la anterior; después, la memoria y el recifrado.
+	now := c.now().UTC()
+	var saveErr error
+	if c.keyPath != "" {
+		candKR, err := keyring.New(req.Epoch, req.RotatedBy, newKey, curKey)
+		if err != nil {
+			return false, fmt.Errorf("preparar llavero recibido: %w", err)
+		}
+		candKR.SetPreviousAdoptedAt(now)
+		saveErr = candKR.SaveFile(c.keyPath)
+	}
+	if saveErr != nil {
+		c.recordKeyPersistErr(saveErr)
+		if mustRerotate {
+			// Este nodo tendría que rotar enseguida, y quien inicia una rotación la cancela si no puede
+			// escribir cluster.key. Adoptar solo en memoria dejaría a un nodo retirado con la clave
+			// vigente si el proceso se corta antes de poder rotar.
+			return false, fmt.Errorf("guardar cluster.key antes de volver a rotar: %w", saveErr)
+		}
+		// Se adopta en memoria, pero el almacén sigue cifrando con la clave que sí está en el archivo:
+		// si el proceso se corta ahora, los datos se siguen pudiendo leer.
+		if c.store != nil {
+			durable, err := keyring.New(curEpoch, curRotatedBy, curKey, nil)
+			if err != nil {
+				return false, fmt.Errorf("preparar llavero del almacén: %w", err)
+			}
+			c.store.SetKeyring(durable)
+		}
+	}
+
+	c.mu.Lock()
+	if c.rotation != nil && c.rotation.cancel != nil {
+		c.rotation.cancel()
+	}
+	c.rotation = supersededRotation(c.rotation, req.Epoch, c.nodeID, mustRerotate)
+	c.dropRemovedPeersLocked()
+	c.keyUnsaved = saveErr != nil
+	if saveErr == nil {
+		c.pendingKeySave = false
+		c.keyPersistErr = ""
+	}
+	c.pendingRerotate = mustRerotate
+	c.mu.Unlock()
+
+	if ok, err := c.kr.RotateAt(req.Epoch, req.RotatedBy, newKey, now); err != nil || !ok {
+		return false, errors.Join(err, errRotationNotAdopted)
+	}
+
+	// N14: si falla el recifrado, la rotación sigue y el recifrado se reintenta.
+	c.tryReencrypt()
+
+	// N13: si un nodo retirado aquí recibió esta clave, se vuelve a rotar antes de soltar rotMu.
+	c.rerotateLocked()
+	return true, nil
+}
+
+func (c *Cluster) setReencryptPending(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendingReencrypt = err != nil
+	c.reencryptErr = ""
+	if err != nil {
+		c.reencryptErr = err.Error()
+	}
+}
+
 func (c *Cluster) tryReencrypt() {
 	if c.store == nil || c.store.IsReadOnly() {
 		return
 	}
-	c.store.SetKeyring(c.kr)
-	if _, err := c.store.ReencryptAll(); err != nil {
-		c.mu.Lock()
+	c.mu.Lock()
+	unsaved := c.keyUnsaved
+	if unsaved {
 		c.pendingReencrypt = true
-		c.reencryptErr = err.Error()
-		c.mu.Unlock()
-		c.logger.Warn("recifrado tras rotación falló; se reintentará", "error", err.Error())
+	}
+	c.mu.Unlock()
+	if unsaved {
+		// N14: nada se cifra con una clave que todavía no está en cluster.key.
 		return
 	}
-	c.mu.Lock()
-	c.pendingReencrypt = false
-	c.reencryptErr = ""
-	c.mu.Unlock()
+	c.store.SetKeyring(c.kr)
+	_, err := c.store.ReencryptAll()
+	c.setReencryptPending(err)
+	if err != nil {
+		c.logger.Warn("recifrado tras rotación falló; se reintentará", "error", err.Error())
+	}
+}
+
+// ensureReencryptedLocked deja todos los datos cifrados con la clave actual y esta en cluster.key, o
+// devuelve ErrReencryptPending. Es la condición de N14 para descartar la clave anterior, sea al
+// iniciar otra rotación, al adoptar otra clave o al vencer los 3 minutos.
+func (c *Cluster) ensureReencryptedLocked() error {
+	c.mu.RLock()
+	unsaved := c.keyUnsaved
+	c.mu.RUnlock()
+	if unsaved {
+		if err := c.persistKeyLocked(); err != nil {
+			return fmt.Errorf("%w: %v", ErrReencryptPending, err)
+		}
+	}
+	if c.store == nil {
+		return nil
+	}
+	c.store.SetKeyring(c.kr)
+	needs, err := c.store.NeedsReencrypt()
+	if err == nil && needs {
+		// Puede faltar por un fallo anterior o porque un lote de mensajes se guardó tarde. En solo
+		// lectura no hay forma de recifrar, así que la clave anterior se conserva.
+		if _, err = c.store.ReencryptAll(); err == nil {
+			needs, err = c.store.NeedsReencrypt()
+		}
+		if err == nil && needs {
+			err = errors.New("quedan filas con otra clave tras recifrar")
+		}
+	}
+	c.setReencryptPending(err)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrReencryptPending, err)
+	}
+	return nil
 }
 
 // clearPreviousKey solo borra la clave anterior si ya no queda nada cifrado con ella (N14).
@@ -800,10 +1017,10 @@ func (c *Cluster) maybeClearPreviousKeyLocked() {
 		return
 	}
 	c.mu.RLock()
-	hasPendingRot := c.rotation != nil && len(c.rotation.pending) > 0
-	pendingSave := c.pendingKeySave
+	busy := c.pendingKeySave || c.pendingRerotate || c.resumeOnStart ||
+		(c.rotation != nil && (c.rotation.rerotating || len(c.rotation.pending) > 0))
 	c.mu.RUnlock()
-	if hasPendingRot || pendingSave {
+	if busy {
 		return
 	}
 	adoptedAt := c.kr.PreviousAdoptedAt()
@@ -820,34 +1037,35 @@ func (c *Cluster) clearPreviousKeyIfReencryptedLocked() {
 	if !c.kr.HasPrevious() {
 		return
 	}
-	if c.store != nil && !c.store.IsReadOnly() {
-		needs, err := c.store.NeedsReencrypt()
-		if err != nil || needs {
-			return
-		}
+	if err := c.ensureReencryptedLocked(); err != nil {
+		return
 	}
 	c.forceClearPreviousKeyLocked()
 }
 
 func (c *Cluster) forceClearPreviousKeyLocked() {
-	if !c.kr.HasPrevious() {
-		return
-	}
 	c.kr.ClearPrevious()
+	_ = c.persistKeyLocked()
+}
+
+// persistKeyLocked escribe en cluster.key el llavero vigente; si falla, el mantenimiento lo reintenta.
+func (c *Cluster) persistKeyLocked() error {
 	if c.keyPath != "" {
 		if err := c.kr.SaveFile(c.keyPath); err != nil {
 			c.recordKeyPersistErr(err)
-			return
+			return err
 		}
 	}
 	c.mu.Lock()
 	c.pendingKeySave = false
+	c.keyUnsaved = false
 	c.keyPersistErr = ""
 	c.mu.Unlock()
+	return nil
 }
 
-func (c *Cluster) allNodeRecords() []model.Record {
-	all := c.state.Snapshot().AllRecords()
+func nodeRecordsOf(snap *state.Snapshot) []model.Record {
+	all := snap.AllRecords()
 	out := make([]model.Record, 0, 4)
 	for _, r := range all {
 		if r.Kind == model.KindNode {

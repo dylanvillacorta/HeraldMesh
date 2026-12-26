@@ -21,12 +21,18 @@ var (
 	ErrNodeRemoved       = errors.New("este nodo fue retirado del clúster y debe volver a unirse")
 	ErrReencryptPending  = errors.New("quedan datos pendientes de recifrar con la clave anterior")
 
+	errRotationNotAdopted = errors.New("el llavero no aceptó la clave nueva")
+
 	// Errores de protocolo para msg_put (contratos.md 3.3).
 	ErrMsgConflict = errors.New("conflict")
 	ErrMsgFull     = errors.New("full")
 	ErrMsgDisabled = errors.New("disabled")
 	ErrMsgStale    = errors.New("stale")
 )
+
+// errCodeKeyNotAdopted es el código con el que se rechaza key_rotate cuando adoptar la clave ahora
+// perdería datos o dejaría la clave a un nodo retirado; quien rota lo reintenta (N14).
+const errCodeKeyNotAdopted = "key_not_adopted"
 
 // MessageHandler es la interfaz mínima que se inyecta en Cluster para delegar
 // las operaciones msg_* hacia internal/delivery (contratos.md 3.3 y 6).

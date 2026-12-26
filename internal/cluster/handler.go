@@ -127,7 +127,7 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Si el emisor autenticó con la clave actual, confirmar que ya no requiere readmisión ni rotación pendiente.
 	if !isPrevious {
-		c.clearPeerRejoinIfConfirmed(env.From)
+		c.confirmPeerKey(env.From, env.KeyID)
 	}
 
 	var respPayload Response
@@ -310,7 +310,7 @@ func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope
 		return
 	}
 	// Limpiar avisos de readmisión y rotación fallida tras completarse la unión/readmisión.
-	c.clearPeerRejoinIfConfirmed(inv.NodeID)
+	c.confirmPeerKey(inv.NodeID, c.kr.CurrentKeyID())
 
 	// Si el servicio aún no está arrancado, enviar el alta; si ya arrancó, la suscripción lo envía.
 	if !c.disableAutoPush && !c.isStarted() {

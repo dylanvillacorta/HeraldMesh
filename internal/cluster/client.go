@@ -174,7 +174,7 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 
 	c.markPeerOK(nodeID, now)
 	if !isPrevResp {
-		c.clearPeerRejoinIfConfirmed(nodeID)
+		c.confirmPeerKey(nodeID, respEnv.KeyID)
 	}
 	return parsed, nil
 }

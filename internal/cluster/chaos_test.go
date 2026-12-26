@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dylanvillacorta/heraldmesh/internal/keyring"
@@ -394,6 +396,10 @@ func TestQA_ChaosRotationAndRemoval(t *testing.T) {
 						if _, ok := s.cfg.Snapshot().NodeByID(rem.id); ok {
 							t.Fatalf("%s aún ve activo al nodo retirado %s", s.id, rem.id)
 						}
+						if rem.kr.CurrentKeyID() == s.kr.CurrentKeyID() {
+							t.Fatalf("el nodo retirado %s conserva la clave vigente de %s (%d/%s)",
+								rem.id, s.id, s.kr.Epoch(), s.kr.CurrentKeyID())
+						}
 					}
 				}
 				d0 := survivors[0].cfg.Snapshot().DigestEntries()
@@ -438,4 +444,256 @@ func TestQA_ChaosRotationAndRemoval(t *testing.T) {
 			})
 		}
 	}
+}
+
+// chaosNet añade retrasos y pérdidas, de petición y de respuesta, a la red simulada. Las semillas
+// varían el escenario; el orden exacto depende también del planificador de Go.
+type chaosNet struct {
+	mu      sync.Mutex
+	rng     *rand.Rand
+	lossPct int
+	delay   time.Duration
+}
+
+func newChaosNet(net *simNetwork, seed int64, lossPct int, delay time.Duration) *chaosNet {
+	c := &chaosNet{rng: rand.New(rand.NewSource(seed)), lossPct: lossPct, delay: delay}
+	net.mu.Lock()
+	defer net.mu.Unlock()
+	net.intercept = func(*http.Request) (*http.Response, bool) {
+		time.Sleep(c.between(0, c.maxDelay()))
+		if c.lost() {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: http.NoBody}, true
+		}
+		return nil, false
+	}
+	net.loseResponse = func(*http.Request) bool { return c.lost() }
+	return c
+}
+
+func (c *chaosNet) lost() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rng.Intn(100) < c.lossPct
+}
+
+func (c *chaosNet) maxDelay() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.delay
+}
+
+func (c *chaosNet) between(from, to time.Duration) time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if to <= from {
+		return from
+	}
+	return from + time.Duration(c.rng.Int63n(int64(to-from)))
+}
+
+func (c *chaosNet) flip() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rng.Intn(2) == 0
+}
+
+func (c *chaosNet) stopLosing() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lossPct = 0
+}
+
+// assertChaosEnd comprueba el final exigido, que se mantiene en el tiempo, que la configuración es la
+// misma y que cada secreto se puede leer del disco después de reiniciar.
+func assertChaosEnd(t *testing.T, net *simNetwork, live, retired []*testNode, secrets map[string]string) {
+	t.Helper()
+	assertConverged(t, net, live, retired)
+	assertStable(t, live)
+	assertConverged(t, net, live, retired)
+	want := live[0].cfg.Snapshot().DigestEntries()
+	for _, tn := range live[1:] {
+		if got := tn.cfg.Snapshot().DigestEntries(); !slices.Equal(got, want) {
+			t.Fatalf("configuración distinta en %s y %s:\n%+v\n%+v", live[0].id, tn.id, want, got)
+		}
+	}
+	for _, tn := range live {
+		fresh := restartTestNode(t, net, tn)
+		for id, secret := range secrets {
+			assertSecretOnDisk(t, fresh, id, secret)
+		}
+		fresh.cl.Stop()
+	}
+	stopAll(retired...)
+}
+
+func newChaosCluster(t *testing.T) (*simNetwork, []*testNode, map[string]string) {
+	t.Helper()
+	net, nodes, _ := newTestClusterNodes(t, "n1", "n2", "n3", "n4", "n5")
+	useLiveClocks(nodes...)
+	secrets := make(map[string]string)
+	for _, i := range []int{0, 1, 4} {
+		secret := "secreto-" + nodes[i].id
+		secrets[putSecret(t, nodes[i], secret)] = secret
+	}
+	startAll(nodes...)
+	time.Sleep(5 * time.Second)
+	synctest.Wait()
+	return net, nodes, secrets
+}
+
+// chaosSimultaneousRemovals: n1 retira n3 y n2 retira n4 casi a la vez, con enlaces cortados al azar y
+// entregas en cualquier orden durante un minuto.
+func chaosSimultaneousRemovals(t *testing.T, seed int64) {
+	net, nodes, secrets := newChaosCluster(t)
+	c := newChaosNet(net, seed, 30, 4*time.Second)
+	n1, n2, n3, n4, n5 := nodes[0], nodes[1], nodes[2], nodes[3], nodes[4]
+
+	for _, from := range nodes {
+		for _, to := range nodes {
+			if from != to && c.flip() && c.flip() {
+				net.cut(from.id, to.id)
+				heal := c.between(time.Second, time.Minute)
+				time.AfterFunc(heal, func() { net.heal(from.id, to.id) })
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	for _, r := range []struct {
+		from   *testNode
+		target string
+	}{{n1, "n3"}, {n2, "n4"}} {
+		wait := c.between(0, 6*time.Second)
+		wg.Go(func() {
+			time.Sleep(wait)
+			if _, err := r.from.cl.RemoveNode(context.Background(), r.target); err != nil {
+				t.Errorf("%s.RemoveNode(%s): %v", r.from.id, r.target, err)
+			}
+		})
+	}
+	wg.Wait()
+	time.Sleep(time.Minute)
+	c.stopLosing()
+	time.Sleep(3 * time.Minute)
+	synctest.Wait()
+	assertChaosEnd(t, net, []*testNode{n1, n2, n5}, []*testNode{n3, n4}, secrets)
+}
+
+// chaosIsolatedRotates: un nodo aislado más de dos minutos retira a otro por su cuenta y vuelve. Si
+// vuelve con el par mayor, con su rotación en marcha y antes de los 3 minutos de la clave anterior, converge
+// solo; si no, N12 lo deja en «debe volver a unirse» y converge al hacerlo.
+func chaosIsolatedRotates(t *testing.T, seed int64) {
+	net, nodes, secrets := newChaosCluster(t)
+	c := newChaosNet(net, seed, 0, 500*time.Millisecond)
+	n1, n2, n3, n4, n5 := nodes[0], nodes[1], nodes[2], nodes[3], nodes[4]
+	isolated, other, target, otherTarget := n2, n1, "n4", "n3"
+	if c.flip() {
+		isolated, other, target, otherTarget = n1, n2, "n3", "n4"
+	}
+	short := c.flip()
+
+	net.isolate(isolated.id)
+	away := c.between(3*time.Minute+10*time.Second, 15*time.Minute)
+	if short {
+		away = c.between(2*time.Minute+5*time.Second, 2*time.Minute+40*time.Second)
+	}
+	sinceOwn := c.between(time.Second, away)
+	if sinceOwn > 115*time.Second && sinceOwn < 125*time.Second {
+		// En su última ronda la clave llegaría solo a algunos y habría que volver a unir a los demás.
+		sinceOwn = 115 * time.Second
+	}
+	expired := sinceOwn >= 2*time.Minute // al volver, también venció el plazo de su propia rotación
+	mustRemove(t, other, otherTarget)
+	time.Sleep(away - sinceOwn)
+	mustRemove(t, isolated, target)
+	time.Sleep(sinceOwn)
+	net.reconnect(isolated.id)
+
+	if !short || expired || isolated == n1 {
+		time.Sleep(c.between(0, 5*time.Minute))
+		synctest.Wait()
+		inviter := other
+		if c.flip() {
+			inviter = n5
+		}
+		if isolated.kr.CurrentKeyID() != inviter.kr.CurrentKeyID() {
+			inv, err := inviter.cl.CreateInvite(isolated.id, isolated.url, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := isolated.cl.Rejoin(context.Background(), inv.Code); err != nil {
+				t.Fatalf("Rejoin de %s: %v", isolated.id, err)
+			}
+		}
+	}
+	time.Sleep(4 * time.Minute)
+	synctest.Wait()
+	assertChaosEnd(t, net, []*testNode{n1, n2, n5}, []*testNode{n3, n4}, secrets)
+}
+
+// chaosRotatorRestarts: quien rotó se reinicia antes de repartir la clave (o tras entregarla solo a
+// algunos), con o sin otro retiro a la vez y con o sin haberse enterado de ese retiro antes de caer.
+func chaosRotatorRestarts(t *testing.T, seed int64) {
+	net, nodes, secrets := newChaosCluster(t)
+	c := newChaosNet(net, seed, 0, 500*time.Millisecond)
+	n1, n2, n3, n4, n5 := nodes[0], nodes[1], nodes[2], nodes[3], nodes[4]
+	rotator, other, target, otherTarget := n1, n2, "n3", "n4"
+	if c.flip() {
+		rotator, other, target, otherTarget = n2, n1, "n4", "n3"
+	}
+	for _, tn := range nodes {
+		// Al azar, alguno sí recibe la clave antes de la caída; puede ser el que otro está retirando.
+		if tn != rotator && (tn == other || c.flip()) {
+			cutBoth(net, rotator.id, tn.id)
+		}
+	}
+	mustRemove(t, rotator, target)
+	live, retired := []*testNode{n1, n2, n5}, []*testNode{n3, n4}
+	down := c.between(0, 20*time.Minute)
+	if c.flip() {
+		mustRemove(t, other, otherTarget)
+		time.Sleep(c.between(0, 5*time.Second))
+		if c.flip() {
+			rec, _ := other.cfg.Snapshot().Record(model.KindNode, otherTarget)
+			rotator.cl.applyRemoteRecords([]model.Record{rec})
+		}
+		down = c.between(0, 80*time.Second) // la otra rotación sigue repartiéndose
+	} else {
+		live = append(live, nodes[slices.IndexFunc(nodes, func(tn *testNode) bool { return tn.id == otherTarget })])
+		retired = slices.DeleteFunc(retired, func(tn *testNode) bool { return tn.id == otherTarget })
+	}
+	rotator.cl.Stop()
+	time.Sleep(down)
+	fresh := restartTestNode(t, net, rotator)
+	live[slices.Index(live, rotator)] = fresh
+	for _, tn := range nodes {
+		if tn != rotator {
+			healBoth(net, rotator.id, tn.id)
+		}
+	}
+	fresh.cl.Start(context.Background())
+	time.Sleep(4 * time.Minute)
+	synctest.Wait()
+	assertChaosEnd(t, net, live, retired, secrets)
+}
+
+func runChaosSeeds(t *testing.T, seeds int64, scenario func(*testing.T, int64)) {
+	t.Parallel()
+	for seed := int64(1); seed <= seeds; seed++ {
+		t.Run(fmt.Sprintf("semilla %d", seed), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { scenario(t, seed) })
+		})
+	}
+}
+
+func TestQA2_ChaosSimultaneousRemovalsAnyOrder(t *testing.T) {
+	runChaosSeeds(t, 12, chaosSimultaneousRemovals)
+}
+
+func TestQA2_ChaosIsolatedOver2MinRotatesAndReturns(t *testing.T) {
+	runChaosSeeds(t, 12, chaosIsolatedRotates)
+}
+
+func TestQA2_ChaosRestartBeforeDistributingKey(t *testing.T) {
+	runChaosSeeds(t, 12, chaosRotatorRestarts)
 }
