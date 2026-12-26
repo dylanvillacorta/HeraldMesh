@@ -97,15 +97,21 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   sola rotación o adopción a la vez.
 - **N13. Rotaciones simultáneas.** Gana el par (época, nodo) mayor. El nodo que pierde adopta la clave ganadora y, si
   el nodo que él retiró sigue recibiendo la clave ganadora, vuelve a rotar con época + 1. Si otro nodo contesta con un
-  par mayor, no ha confirmado esa clave: conoce una ganadora que está por llegar. Un nodo readmitido después de
-  terminada la rotación no se vuelve a quitar. Si un nodo rota otra vez antes de terminar el reparto, a cada pendiente
-  le envía la clave nueva en un sobre con la última clave que ese nodo tiene.
+  par mayor, no ha confirmado esa clave: conoce una ganadora que está por llegar. La lista de registros de nodos de
+  `key_rotate` es la del momento en que empezó esa rotación, es decir, la de los nodos que reciben la clave, y no cambia
+  en los reintentos. Quien adopta la clave la compara con lo que sabe: si en ella figura vivo un nodo que él mismo borró
+  con una versión mayor, ese nodo tiene la clave y hay que volver a rotar, aunque la rotación propia hubiera terminado o
+  el proceso se hubiera reiniciado. Un nodo readmitido después de terminada la rotación no se vuelve a quitar. Si un
+  nodo rota otra vez antes de terminar el reparto, a cada pendiente le envía la clave nueva en un sobre con la última
+  clave que ese nodo tiene, también si ya se le había marcado como «debe volver a unirse».
 - **N14. Recifrado.** Al adoptar una clave, el nodo escribe primero `cluster.key` con la actual y la anterior, y después
   vuelve a cifrar secretos, mensajes y clave privada en una transacción. Si se corta a la mitad, al arrancar lee con
   cualquiera de las dos y termina el trabajo. La clave anterior se conserva 3 minutos desde la adopción, también tras un
   reinicio, y solo se borra si ya no queda nada cifrado con ella. Si no se puede escribir `cluster.key`, quien inicia la
   rotación la cancela sin cambiar nada, y quien la recibe la adopta en memoria, avisa y reintenta la escritura cada 5
-  segundos. Si falla el recifrado, la rotación sigue y el recifrado se reintenta.
+  segundos. Si falla el recifrado, la rotación sigue y el recifrado se reintenta cada 5 segundos hasta que no quede nada
+  con la clave anterior. Nunca se descarta una clave con la que todavía hay algo cifrado: mientras sea así, el nodo no
+  inicia otra rotación ni adopta otra clave, y quien rota lo reintenta.
 - **N15. Nodo retirado.** Al enterarse de su retiro, deja de aceptar `/notify` (503) y lo muestra en el panel. Sigue
   enviando los mensajes que ya tenía.
 - **N16. Nodo deshabilitado.** Sigue sincronizando configuración, pero no recibe copias, no releva y responde 503 en
@@ -244,7 +250,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **S8. Asistente interrumpido.** Crear o unirse queda hecho del todo o no queda hecho. Tras un fallo o un corte en
   cualquier paso, el nodo sigue sin configurar y se puede repetir. La base se prepara con un nombre temporal y se
   renombra al final; un `cluster.key` sin base cuenta como nodo sin configurar y, antes de crear otro, se guarda una
-  copia con la fecha en el nombre.
+  copia con la fecha en el nombre. Los archivos `-wal` y `-shm` que queden de una base que ya no está se apartan igual,
+  porque SQLite los aplicaría a la base nueva.
 
 ## 6. Panel y API privada
 

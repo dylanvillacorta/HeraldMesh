@@ -241,6 +241,7 @@ uno como 32 bytes; un campo ausente cuenta como texto vacío.
 
 - `heraldmesh.db` (más `-wal` y `-shm`).
 - `cluster.key`: `{"format":1,"epoch":1,"rotated_by":"n1","key":"<base64>","previous":"<base64 o null>"}`.
+  Mientras haya clave anterior incluye también `previous_adopted_at`, la hora en que dejó de ser la actual (N14).
 
 ## 5. Línea de comandos
 
