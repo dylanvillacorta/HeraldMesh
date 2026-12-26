@@ -26,6 +26,7 @@ Está pensada para seguirla de principio a fin sin conocer la arquitectura inter
   - Arquitectura `amd64` (`x86_64`) o `arm64` (`aarch64`).
   - Acceso saliente a internet por HTTPS (443) y SMTP si usas correo (465 o 587). **No necesitas abrir puertos entrantes** en el router ni en el cortafuegos.
   - Acceso por SSH para administrar el panel.
+  - Unos 512 MB de memoria libre y 2 GB de disco libre (detalle en la sección 1.1).
   - `unzip`, para abrir el paquete de despliegue (`sudo apt install unzip` en Debian o Ubuntu).
 - **Cuenta gratuita de Cloudflare** con tu dominio `tudominio.com` activo.
 - **En tu equipo local** (para publicar el Worker y comprobar el despliegue):
@@ -37,6 +38,27 @@ Está pensada para seguirla de principio a fin sin conocer la arquitectura inter
 - **Un canal de notificación listo** (al menos uno):
   - **Telegram:** token del bot (`@BotFather`) y `chat_id`.
   - **Correo (SMTP):** servidor, puerto (`465` TLS o `587` STARTTLS), usuario, contraseña, remitente y destinatarios.
+
+### 1.1 Memoria, procesador y disco
+
+Medido en cada nodo de un clúster de dos, con canales falsos y dos procesadores. El porcentaje es de un procesador.
+
+| Situación | Memoria | Procesador |
+| :--- | :--- | :--- |
+| En reposo, recién configurado | 17 MB | 0 % |
+| 1 mensaje por segundo | 20 MB | 0,2 % |
+| 50 mensajes por segundo | 27 MB | 5–8 % |
+| 500 mensajes por segundo | 53–60 MB | 28–46 % |
+| En reposo tras unos 15 000 mensajes en el día | 40–44 MB | 0 % |
+| En reposo tras unos 28 000 mensajes en el día | 67–71 MB | 0 % |
+| Canal caído y 12 000 mensajes de 1 KB esperando | 118–123 MB | 28–55 % |
+| Colas llenas | 240 MB (pico de 252 MB) | 5–22 % |
+
+- `compose.yaml` pone a `heraldmesh` un techo de **384 MB**. Es un límite, no una reserva.
+- `cloudflared` va aparte: 35 MB medidos sin conexión con Cloudflare. Con tráfico real puede ser algo más.
+- **Disco por mensaje y nodo:** 1,5 KB para un texto de 500 bytes, 2,7 KB para 1 KB y 79 KB para 60 KB. Con 1000 mensajes
+  cortos al día y 30 días de historial son unos 46 MB. El historial se ajusta en el panel, de 1 a 365 días.
+- **Disco fijo:** unos 125 MB de imágenes y, como mucho, 60 MB de registros, que rotan solos.
 
 ---
 

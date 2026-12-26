@@ -66,7 +66,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   otro. El cliente no sigue redirecciones. Quien no tiene la clave no puede agotar la memoria ni las conexiones:
   todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 32 MB, contado por lo que de verdad se ha
   recibido y no por lo declarado; todo cuerpo, también el pequeño, debe llegar a un ritmo mínimo; y una conexión que
-  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta.
+  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta. El
+  puerto público admite 512 conexiones a la vez.
 
 ## 3. Unión y retiro de nodos
 
@@ -265,7 +266,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 
 - **S9. Consumo.** El servicio cabe en un servidor pequeño: en reposo no pasa de unas decenas de MB, también tras el
   asistente, un inicio de sesión o un pico de carga, porque devuelve al sistema la memoria que ya no usa; y con todas
-  las colas llenas se queda por debajo del límite que fija `compose.yaml`. Los registros de los contenedores rotan y
+  las colas llenas se queda por debajo del límite que fija `compose.yaml` (384 MB). El reposo crece con los mensajes de
+  las últimas 24 horas, por los resúmenes de M14. `compose.yaml` también limita los búferes de red del contenedor, que
+  cuentan en ese límite; supone que quien se conecta es `cloudflared`, en la misma máquina. Los registros de los contenedores rotan y
   tienen tope. El espacio que libera la purga se reutiliza.
 
 ## 6. Panel y API privada
