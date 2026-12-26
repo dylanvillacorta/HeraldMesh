@@ -213,7 +213,7 @@ Petición: `{"op":"<operación>","body":{…}}`. Respuesta: `{"ok":true,"body":{
 | Operación | Petición (`body`) | Respuesta (`body`) |
 | :--- | :--- | :--- |
 | `join` | `{"public_key":"<base64>"}` | `{"node_id","url","epoch","rotated_by","key":"<base64>","records":[…]}` |
-| `key_rotate` | `{"epoch","rotated_by","wrapped":{"nonce","data"},"records":[…nodos…]}` | `{"epoch","rotated_by"}` vigentes tras procesarla |
+| `key_rotate` | `{"epoch","rotated_by","wrapped":{"nonce","data"},"records":[…nodos…]}` | `{"epoch","rotated_by"}` vigentes tras procesarla; o error `key_not_adopted` si aún no puede adoptarla sin perder datos (N14): quien rota lo reintenta |
 | `config_push` | `{"records":[…]}` | `{"records":[…]}`: los propios que ganaron a los recibidos |
 | `config_digest` | `{"entries":[{"kind","id","version","node_id","deleted"}]}` | `{"records":[…],"want":[{"kind","id"}]}`; quien pregunta responde a `want` con `config_push` |
 | `msg_put` | `{"message":{…}}` | `{"stored":true}` o error `conflict`, `full`, `disabled`, `stale` |

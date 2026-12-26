@@ -104,6 +104,10 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   el proceso se hubiera reiniciado. Un nodo readmitido después de terminada la rotación no se vuelve a quitar. Si un
   nodo rota otra vez antes de terminar el reparto, a cada pendiente le envía la clave nueva en un sobre con la última
   clave que ese nodo tiene, también si ya se le había marcado como «debe volver a unirse».
+  **Límite.** Volver a rotar le toca solo a quien borró al nodo. Con hasta tres nodos, lo que admite esta versión, basta
+  salvo en los retiros cruzados: dos nodos incomunicados que se quitan entre sí, o cada uno a otro distinto. Entonces
+  vale la lista de quien tenga el par mayor; quien quede fuera vuelve a unirse, y el administrador revisa la lista de
+  nodos y repite el retiro que falte, lo que crea otra clave.
 - **N14. Recifrado.** Al adoptar una clave, el nodo escribe primero `cluster.key` con la actual y la anterior, y después
   vuelve a cifrar secretos, mensajes y clave privada en una transacción. Si se corta a la mitad, al arrancar lee con
   cualquiera de las dos y termina el trabajo. La clave anterior se conserva 3 minutos desde la adopción, también tras un
