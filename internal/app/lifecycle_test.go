@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -309,13 +310,28 @@ func TestDegradedStart(t *testing.T) {
 	source.stop()
 	clean := t.TempDir()
 	copyOpenFiles(t, source.dir, clean)
+	// Con -wal y -shm presentes, SQLite abre y escribe sin error aunque la carpeta sea de solo lectura:
+	// este caso solo lo detecta datadir.go.
+	onlyDir := t.TempDir()
+	copyOpenFiles(t, crashed, onlyDir)
 	if fi, err := os.Stat(filepath.Join(crashed, store.DBFileName+"-wal")); err != nil || fi.Size() == 0 {
 		t.Fatalf("la copia del corte no tiene -wal: %v", err)
 	}
 
-	for name, dir := range map[string]string{"tras un corte": crashed, "tras un cierre limpio": clean} {
+	for name, tc := range map[string]struct {
+		dir      string
+		fileMode os.FileMode
+	}{
+		"tras un corte":                  {crashed, 0o400},
+		"tras un cierre limpio":          {clean, 0o400},
+		"solo la carpeta, tras un corte": {onlyDir, 0o600},
+	} {
 		t.Run(name, func(t *testing.T) {
-			setReadOnly(t, dir)
+			dir := tc.dir
+			if tc.fileMode != 0o400 && runtime.GOOS == "windows" {
+				t.Skip("en Windows los permisos de la carpeta no impiden crear archivos")
+			}
+			setReadOnly(t, dir, tc.fileMode)
 			n := newTestNode(t, func(o *Options) { o.DataDir = dir }).start()
 			if !n.app.Runtime().Store.IsReadOnly() {
 				t.Fatal("la base no quedó en solo lectura")
@@ -356,7 +372,7 @@ func copyOpenFiles(t *testing.T, from, to string) {
 	}
 }
 
-func setReadOnly(t *testing.T, dir string) {
+func setReadOnly(t *testing.T, dir string, fileMode os.FileMode) {
 	t.Helper()
 	setMode := func(dirMode, fileMode os.FileMode) {
 		entries, err := os.ReadDir(dir)
@@ -372,7 +388,7 @@ func setReadOnly(t *testing.T, dir string) {
 			t.Fatal(err)
 		}
 	}
-	setMode(0o500, 0o400)
+	setMode(0o500, fileMode)
 	t.Cleanup(func() { setMode(0o700, 0o600) })
 }
 
