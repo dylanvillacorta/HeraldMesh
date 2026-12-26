@@ -202,6 +202,23 @@ func TestRemoveAndRejoinNode(t *testing.T) {
 	}
 }
 
+// La invitación vale una sola vez y la clave nueva se entrega una sola vez:
+// cerrar el navegador a mitad no puede dejar el trabajo a medias.
+func TestClosedBrowserDoesNotInterrupt(t *testing.T) {
+	t.Parallel()
+	n1 := startNode(t, "n1")
+	n2 := startUnconfigured(t, "n2", onNetwork(n1.net))
+	n2.do("POST", "/api/setup", object{"code": n2.setup.CurrentCode(), "mode": "join", "invite": n1.invite("n2")}, browserClosed).
+		want(http.StatusOK)
+	n2.login()
+	n1.do("DELETE", "/api/cluster/nodes/n2", nil, browserClosed).want(http.StatusOK)
+	eventually(t, "n2 se entera de su retiro", func() bool { return n2.status()["state"] == "removed" })
+	n2.do("POST", "/api/cluster/rejoin", object{"invite": n1.invite("n2")}, browserClosed).want(http.StatusOK)
+	if state := n2.status()["state"]; state != "ok" {
+		t.Errorf("estado %v", state)
+	}
+}
+
 func (n *testNode) currentKey() []byte {
 	n.t.Helper()
 	return must(keyring.LoadFile(n.dir + "/" + keyring.FileName)).CurrentKey()

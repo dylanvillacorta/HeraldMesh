@@ -102,6 +102,9 @@ func (nw *network) RoundTrip(req *http.Request) (*http.Response, error) {
 	nw.mu.Lock()
 	h := nw.hosts[req.URL.Hostname()]
 	nw.mu.Unlock()
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	if h == nil {
 		return nil, errors.New("conexión rechazada")
 	}
@@ -445,6 +448,7 @@ type call struct {
 	header  http.Header
 	host    string
 	reveals bool
+	closed  bool
 }
 
 type callOption func(*call)
@@ -454,6 +458,9 @@ func noOrigin(c *call)  { c.header.Del("Origin") }
 
 // deliversSecret marca las tres respuestas que entregan un secreto por única vez.
 func deliversSecret(c *call) { c.reveals = true }
+
+// browserClosed cancela la petición, como si se cerrara el navegador a mitad.
+func browserClosed(c *call) { c.closed = true }
 
 func withCookie(value string) callOption {
 	return func(c *call) { c.header.Set("Cookie", sessionCookieName+"="+value) }
@@ -497,6 +504,11 @@ func (n *testNode) do(method, target string, body any, options ...callOption) re
 	}
 	req := httptest.NewRequest(method, target, reader)
 	req.Header, req.Host = c.header, c.host
+	if c.closed {
+		ctx, cancel := context.WithCancel(req.Context())
+		cancel()
+		req = req.WithContext(ctx)
+	}
 	rec := httptest.NewRecorder()
 	n.handler.ServeHTTP(rec, req)
 	res := reply{t: n.t, name: method + " " + target, status: rec.Code, header: rec.Result().Header, body: rec.Body.Bytes()}
