@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -42,25 +43,29 @@ var (
 
 // KeyFile es la representación JSON de /data/cluster.key (contratos.md 4).
 type KeyFile struct {
-	Format    int     `json:"format"`
-	Epoch     uint64  `json:"epoch"`
-	RotatedBy string  `json:"rotated_by"`
-	Key       string  `json:"key"`
-	Previous  *string `json:"previous"`
+	Format            int     `json:"format"`
+	Epoch             uint64  `json:"epoch"`
+	RotatedBy         string  `json:"rotated_by"`
+	Key               string  `json:"key"`
+	Previous          *string `json:"previous"`
+	PreviousAdoptedAt *string `json:"previous_adopted_at,omitempty"`
 }
+
+const keyTimeFormat = "2006-01-02T15:04:05.000Z"
 
 // Keyring mantiene la clave actual y opcionalmente la anterior del clúster,
 // junto con sus key_id derivados y sus claves de almacenamiento.
 type Keyring struct {
-	mu             sync.RWMutex
-	epoch          uint64
-	rotatedBy      string
-	current        []byte
-	currentID      string
-	currentStorage []byte
-	previous       []byte
-	previousID     string
-	prevStorage    []byte
+	mu                sync.RWMutex
+	epoch             uint64
+	rotatedBy         string
+	current           []byte
+	currentID         string
+	currentStorage    []byte
+	previous          []byte
+	previousID        string
+	prevStorage       []byte
+	previousAdoptedAt time.Time
 }
 
 // GenerateClusterKey genera una clave aleatoria de 32 bytes.
@@ -212,6 +217,41 @@ func (kr *Keyring) CurrentKey() []byte {
 	return append([]byte(nil), kr.current...)
 }
 
+// Snapshot devuelve de forma atómica (época, nodo que rota, clave actual)
+// para evitar mezclar valores durante una rotación concurrente (N5).
+func (kr *Keyring) Snapshot() (epoch uint64, rotatedBy string, key []byte) {
+	kr.mu.RLock()
+	defer kr.mu.RUnlock()
+	return kr.epoch, kr.rotatedBy, append([]byte(nil), kr.current...)
+}
+
+// PreviousAdoptedAt devuelve la hora UTC en que se adoptó la clave actual y la
+// anterior pasó a serlo (cero si no se registró o no hay clave anterior) (N14).
+func (kr *Keyring) PreviousAdoptedAt() time.Time {
+	kr.mu.RLock()
+	defer kr.mu.RUnlock()
+	return kr.previousAdoptedAt
+}
+
+// SetPreviousAdoptedAt fija la hora de adopción de la clave anterior si existe (N14).
+func (kr *Keyring) SetPreviousAdoptedAt(t time.Time) {
+	kr.mu.Lock()
+	defer kr.mu.Unlock()
+	if len(kr.previous) > 0 {
+		kr.previousAdoptedAt = t.UTC()
+	}
+}
+
+// PreviousKey devuelve una copia de la clave anterior o nil si no existe.
+func (kr *Keyring) PreviousKey() []byte {
+	kr.mu.RLock()
+	defer kr.mu.RUnlock()
+	if len(kr.previous) == 0 {
+		return nil
+	}
+	return append([]byte(nil), kr.previous...)
+}
+
 // CurrentSyncKey devuelve el key_id y la clave /sync derivada para senderNodeID.
 func (kr *Keyring) CurrentSyncKey(senderNodeID string) (string, []byte, error) {
 	kr.mu.RLock()
@@ -290,6 +330,12 @@ func (kr *Keyring) CanAdoptRotation(epoch uint64, rotatedBy string) bool {
 // Rotate adopta una nueva clave si (epoch, rotatedBy) es mayor que la actual (N12).
 // La clave actual pasa a ser la anterior.
 func (kr *Keyring) Rotate(epoch uint64, rotatedBy string, newKey []byte) (bool, error) {
+	return kr.RotateAt(epoch, rotatedBy, newKey, time.Now().UTC())
+}
+
+// RotateAt adopta una nueva clave registrando adoptedAt como inicio de la
+// ventana de conservación de la clave anterior (N12, N14).
+func (kr *Keyring) RotateAt(epoch uint64, rotatedBy string, newKey []byte, adoptedAt time.Time) (bool, error) {
 	if len(newKey) != KeySize {
 		return false, fmt.Errorf("clave nueva inválida: se esperaban %d bytes", KeySize)
 	}
@@ -306,6 +352,7 @@ func (kr *Keyring) Rotate(epoch uint64, rotatedBy string, newKey []byte) (bool, 
 	kr.previous = kr.current
 	kr.previousID = kr.currentID
 	kr.prevStorage = kr.currentStorage
+	kr.previousAdoptedAt = adoptedAt.UTC()
 	kr.current = append([]byte(nil), newKey...)
 	kr.currentID = KeyID(kr.current)
 	kr.currentStorage = curStorage
@@ -314,13 +361,42 @@ func (kr *Keyring) Rotate(epoch uint64, rotatedBy string, newKey []byte) (bool, 
 	return true, nil
 }
 
-// ClearPrevious elimina la clave anterior tras completar el recifrado (N14).
+// ForceRotateAt adopta incondicionalmente una clave (para readmisión N8, donde
+// la época del clúster puede ser menor o igual a la época local obsoleta).
+func (kr *Keyring) ForceRotateAt(epoch uint64, rotatedBy string, newKey []byte, adoptedAt time.Time) error {
+	if len(newKey) != KeySize {
+		return fmt.Errorf("clave nueva inválida: se esperaban %d bytes", KeySize)
+	}
+	curStorage, err := DeriveStorageKey(newKey)
+	if err != nil {
+		return err
+	}
+	newID := KeyID(newKey)
+
+	kr.mu.Lock()
+	defer kr.mu.Unlock()
+	if newID != kr.currentID {
+		kr.previous = kr.current
+		kr.previousID = kr.currentID
+		kr.prevStorage = kr.currentStorage
+		kr.previousAdoptedAt = adoptedAt.UTC()
+	}
+	kr.current = append([]byte(nil), newKey...)
+	kr.currentID = newID
+	kr.currentStorage = curStorage
+	kr.epoch = epoch
+	kr.rotatedBy = rotatedBy
+	return nil
+}
+
+// ClearPrevious elimina la clave anterior tras completar el recifrado y la ventana N14.
 func (kr *Keyring) ClearPrevious() {
 	kr.mu.Lock()
 	defer kr.mu.Unlock()
 	kr.previous = nil
 	kr.previousID = ""
 	kr.prevStorage = nil
+	kr.previousAdoptedAt = time.Time{}
 }
 
 // MarshalJSONBytes devuelve el contenido JSON exacto de cluster.key (contratos.md 4).
@@ -336,6 +412,10 @@ func (kr *Keyring) MarshalJSONBytes() ([]byte, error) {
 	if len(kr.previous) > 0 {
 		prev := base64.StdEncoding.EncodeToString(kr.previous)
 		kf.Previous = &prev
+		if !kr.previousAdoptedAt.IsZero() {
+			ts := kr.previousAdoptedAt.UTC().Format(keyTimeFormat)
+			kf.PreviousAdoptedAt = &ts
+		}
 	}
 	b, err := json.Marshal(kf)
 	if err != nil {
@@ -426,7 +506,16 @@ func LoadFile(path string) (*Keyring, error) {
 			return nil, fmt.Errorf("%w: clave anterior inválida", ErrInvalidKeyFile)
 		}
 	}
-	return New(kf.Epoch, kf.RotatedBy, cur, prev)
+	kr, err := New(kf.Epoch, kf.RotatedBy, cur, prev)
+	if err != nil {
+		return nil, err
+	}
+	if len(prev) > 0 && kf.PreviousAdoptedAt != nil && *kf.PreviousAdoptedAt != "" {
+		if t, parseErr := time.Parse(time.RFC3339Nano, *kf.PreviousAdoptedAt); parseErr == nil {
+			kr.previousAdoptedAt = t.UTC()
+		}
+	}
+	return kr, nil
 }
 
 func storageAAD(keyID, recordID string) []byte {

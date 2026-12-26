@@ -120,6 +120,35 @@ func TestFutureSchema_S4(t *testing.T) {
 	}
 }
 
+func TestConsumeInviteAtomic(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), DBFileName)
+	kr := newTestKeyring(t)
+	st, err := Open(Options{Path: dbPath, Keyring: kr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	inv := model.Invite{
+		SecretHash: "abc123",
+		NodeID:     "n2",
+		URL:        "https://n2.example.com",
+		ExpiresAt:  model.FormatTime(now.Add(15 * time.Minute)),
+	}
+	if err := st.SaveInvite(inv); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := st.ConsumeInvite("abc123", now)
+	if err != nil || !ok || got.NodeID != "n2" || got.URL != "https://n2.example.com" {
+		t.Fatalf("ConsumeInvite primer uso falló: ok=%v err=%v got=%+v", ok, err, got)
+	}
+	if _, ok2, err2 := st.ConsumeInvite("abc123", now); err2 != nil || ok2 {
+		t.Fatalf("ConsumeInvite segundo uso debe fallar: ok=%v err=%v", ok2, err2)
+	}
+}
+
 func TestRecordsEncryptAndLoad_C7(t *testing.T) {
 	t.Parallel()
 	kr := newTestKeyring(t)

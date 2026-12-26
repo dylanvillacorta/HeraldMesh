@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,6 +77,9 @@ func TestSyncVectorsRejectEveryFieldTamper(t *testing.T) {
 }
 
 func TestStartWorkerProcessWithSpaces(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("sin node en el PATH: el paso Worker de scripts/verify.ps1 ejecuta esta prueba")
+	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("abs repoRoot: %v", err)

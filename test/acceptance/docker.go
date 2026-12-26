@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,7 +30,11 @@ type dockerEnv struct {
 	containers  []string
 	networks    []string
 	volumes     []string
-	nodeLogs    map[string]string
+
+	scenario     string
+	nodeLogFiles map[string]string // contenedor de nodo → archivo de log
+	store        *nodeLogStore
+	subnets      *atomic.Uint64 // subredes explícitas ya probadas en la ejecución
 }
 
 func newDockerEnv(runID, image, fakesImage, logsDir string, keep bool) *dockerEnv {
@@ -39,24 +45,11 @@ func newDockerEnv(runID, image, fakesImage, logsDir string, keep bool) *dockerEn
 		fakesImage: fakesImage,
 		logsDir:    logsDir,
 		keep:       keep,
-		nodeLogs:   make(map[string]string),
-	}
-}
 
-func (d *dockerEnv) recordNodeLog(key, content string) {
-	d.mu.Lock()
-	d.nodeLogs[key] = content
-	d.mu.Unlock()
-}
-
-func (d *dockerEnv) allNodeLogs() map[string]string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	out := make(map[string]string, len(d.nodeLogs))
-	for k, v := range d.nodeLogs {
-		out[k] = v
+		nodeLogFiles: make(map[string]string),
+		store:        &nodeLogStore{files: make(map[string]bool)},
+		subnets:      &atomic.Uint64{},
 	}
-	return out
 }
 
 func (d *dockerEnv) run(ctx context.Context, args ...string) (string, error) {
@@ -79,13 +72,37 @@ func (d *dockerEnv) buildFakesImage(ctx context.Context, repoRoot string) error 
 
 func (d *dockerEnv) createNetwork(ctx context.Context, name string) (string, error) {
 	full := fmt.Sprintf("hm-%s-%s", d.runID, name)
-	if _, err := d.run(ctx, "network", "create", "--label", "heraldmesh=true", "--label", d.label, full); err != nil {
+	d.track(&d.networks, full)
+	create := []string{"--label", "heraldmesh=true", "--label", d.label, full}
+	_, err := d.run(ctx, append([]string{"network", "create"}, create...)...)
+	if err != nil && poolsExhausted(err) {
+		err = d.createNetworkWithSubnet(ctx, create)
+	}
+	if err != nil {
 		return "", err
 	}
-	d.mu.Lock()
-	d.networks = append(d.networks, full)
-	d.mu.Unlock()
 	return full, nil
+}
+
+func poolsExhausted(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "predefined address pools") || strings.Contains(msg, "non-overlapping IPv4 address pool")
+}
+
+// createNetworkWithSubnet pide una subred explícita cuando Docker ya repartió todos sus rangos predefinidos (unas 30
+// redes en total, contando las de otros proyectos): con 4 escenarios a la vez pueden no caber.
+func (d *dockerEnv) createNetworkWithSubnet(ctx context.Context, create []string) error {
+	// El punto de partida depende de la ejecución para que dos a la vez no prueben las mismas subredes.
+	start, _ := strconv.ParseUint(d.runID, 16, 64)
+	var err error
+	for range 256 {
+		subnet := fmt.Sprintf("10.213.%d.0/24", (start+d.subnets.Add(1))%256)
+		_, err = d.run(ctx, append([]string{"network", "create", "--subnet", subnet}, create...)...)
+		if err == nil || !strings.Contains(err.Error(), "overlap") {
+			break
+		}
+	}
+	return err
 }
 
 func (d *dockerEnv) connectNetwork(ctx context.Context, network, container string, aliases ...string) error {
@@ -105,17 +122,16 @@ func (d *dockerEnv) disconnectNetwork(ctx context.Context, network, container st
 
 func (d *dockerEnv) createVolume(ctx context.Context, name string) (string, error) {
 	full := fmt.Sprintf("hm-%s-%s", d.runID, name)
+	d.track(&d.volumes, full)
 	if _, err := d.run(ctx, "volume", "create", "--label", "heraldmesh=true", "--label", d.label, full); err != nil {
 		return "", err
 	}
-	d.mu.Lock()
-	d.volumes = append(d.volumes, full)
-	d.mu.Unlock()
 	return full, nil
 }
 
 func (d *dockerEnv) createTmpfsVolume(ctx context.Context, name, size string) (string, error) {
 	full := fmt.Sprintf("hm-%s-%s", d.runID, name)
+	d.track(&d.volumes, full)
 	if _, err := d.run(ctx,
 		"volume", "create",
 		"--driver", "local",
@@ -128,9 +144,6 @@ func (d *dockerEnv) createTmpfsVolume(ctx context.Context, name, size string) (s
 	); err != nil {
 		return "", err
 	}
-	d.mu.Lock()
-	d.volumes = append(d.volumes, full)
-	d.mu.Unlock()
 	return full, nil
 }
 
@@ -201,12 +214,10 @@ func (d *dockerEnv) startFakes(ctx context.Context, name, certVolume, network st
 		"-p", "127.0.0.1:0:8090",
 		d.fakesImage,
 	}
+	d.track(&d.containers, full)
 	if _, err := d.run(ctx, args...); err != nil {
 		return "", "", err
 	}
-	d.mu.Lock()
-	d.containers = append(d.containers, full)
-	d.mu.Unlock()
 	port, err := d.mappedPort(ctx, full, "8090/tcp")
 	if err != nil {
 		return "", "", err
@@ -261,11 +272,13 @@ func (d *dockerEnv) startNode(ctx context.Context, spec nodeSpec) (*runningNode,
 	args = append(args, d.image)
 	args = append(args, spec.extraArgs...)
 
+	d.track(&d.containers, full)
 	if _, err := d.run(ctx, args...); err != nil {
 		return nil, err
 	}
+	logFile := d.store.register(d.scenarioLogsDir(), full)
 	d.mu.Lock()
-	d.containers = append(d.containers, full)
+	d.nodeLogFiles[full] = logFile
 	d.mu.Unlock()
 
 	if spec.meshNet != "" {
@@ -361,39 +374,6 @@ func (d *dockerEnv) copyTo(ctx context.Context, container, dstPath string, conte
 	}
 	_, err = d.run(ctx, "cp", src, container+":"+dstPath)
 	return err
-}
-
-func (d *dockerEnv) saveLogs(ctx context.Context, scenario string, containers ...string) {
-	if d.logsDir == "" {
-		return
-	}
-	dir := filepath.Join(d.logsDir, scenario)
-	_ = os.MkdirAll(dir, 0o755)
-	for _, c := range containers {
-		out, err := d.logs(ctx, c)
-		if err != nil && out == "" {
-			continue
-		}
-		_ = os.WriteFile(filepath.Join(dir, c+".log"), []byte(out), 0o644)
-	}
-}
-
-func (d *dockerEnv) removeContainers(ctx context.Context, names ...string) {
-	for _, n := range names {
-		_, _ = d.run(ctx, "rm", "-f", n)
-	}
-}
-
-func (d *dockerEnv) removeNetworks(ctx context.Context, names ...string) {
-	for _, n := range names {
-		_, _ = d.run(ctx, "network", "rm", n)
-	}
-}
-
-func (d *dockerEnv) removeVolumes(ctx context.Context, names ...string) {
-	for _, n := range names {
-		_, _ = d.run(ctx, "volume", "rm", n)
-	}
 }
 
 // cleanup elimina exclusivamente los recursos etiquetados con el runID de esta ejecución.
