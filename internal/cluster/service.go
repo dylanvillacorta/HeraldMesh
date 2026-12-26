@@ -62,15 +62,19 @@ type peerKeyInfo struct {
 }
 
 type activeRotation struct {
-	epoch       uint64
-	rotatedBy   string
-	newKey      []byte
-	removedNode string
+	epoch     uint64
+	rotatedBy string
+	newKey    []byte
+	// nodeRecords es la lista de nodos del momento en que empezó la rotación, es decir, la de los
+	// nodos que reciben la clave; no cambia en los reintentos (N13).
+	nodeRecords []model.Record
 	pending     map[string]bool
 	failed      map[string]bool
-	peerKeys    map[string]peerKeyInfo
-	rerotating  bool
-	cancel      context.CancelFunc
+	// peerKeys son las claves que puede tener cada nodo sin confirmar, la más probable primero.
+	peerKeys map[string][]peerKeyInfo
+	// rerotating indica que otra clave reemplazó a esta y falta volver a rotar (N13).
+	rerotating bool
+	cancel     context.CancelFunc
 }
 
 // NewHTTPClient construye un cliente HTTP para /sync que no sigue redirecciones
@@ -139,9 +143,12 @@ type Cluster struct {
 	historyDays      int
 	lastPersistErr   string
 	pendingKeySave   bool
+	keyUnsaved       bool // la clave actual solo está en memoria; el almacén sigue con la del archivo (N14)
 	keyPersistErr    string
 	pendingReencrypt bool
 	reencryptErr     string
+	pendingRerotate  bool // un nodo retirado tiene la clave vigente y falta volver a rotar (N13)
+	resumeOnStart    bool // el reinicio dejó una rotación sin confirmar que Start debe retomar
 	lastKeyErrLogAt  time.Time
 
 	lifecycleMu sync.Mutex
@@ -254,6 +261,8 @@ func New(opts Options) (*Cluster, error) {
 		h := opts.MsgHandler
 		c.msgHandler.Store(&h)
 	}
+	resume, rerotate := c.restartPlan()
+	c.resumeOnStart = resume || rerotate
 	return c, nil
 }
 
@@ -329,11 +338,27 @@ func (c *Cluster) RecoverIfNeeded() error {
 }
 
 // Start arranca la sincronización periódica de config_digest y el envío de config_push al editar.
+// Si el proceso anterior se cortó con una rotación a medias, la retoma antes de hablar con nadie.
 func (c *Cluster) Start(parentCtx context.Context) {
+	if !c.begin(parentCtx) {
+		return
+	}
+	c.resumeAfterRestart()
+	go func() {
+		defer c.wg.Done()
+		c.digestLoop()
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.maintenanceLoop()
+	}()
+}
+
+func (c *Cluster) begin(parentCtx context.Context) bool {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 	if c.started {
-		return
+		return false
 	}
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -368,15 +393,8 @@ func (c *Cluster) Start(parentCtx context.Context) {
 		})
 	}
 
-	c.wg.Add(2)
-	go func() {
-		defer c.wg.Done()
-		c.digestLoop()
-	}()
-	go func() {
-		defer c.wg.Done()
-		c.maintenanceLoop()
-	}()
+	c.wg.Add(2) // digestLoop y maintenanceLoop
+	return true
 }
 
 // Stop detiene las tareas en segundo plano del clúster.
@@ -444,21 +462,13 @@ func (c *Cluster) runMaintenanceTick() {
 	needReenc := c.pendingReencrypt
 	c.mu.RUnlock()
 
-	if needKeySave && c.keyPath != "" {
-		if err := c.kr.SaveFile(c.keyPath); err != nil {
-			c.recordKeyPersistErr(err)
-		} else {
-			c.mu.Lock()
-			c.pendingKeySave = false
-			c.keyPersistErr = ""
-			c.mu.Unlock()
-		}
+	if needKeySave {
+		_ = c.persistKeyLocked()
 	}
-
 	if needReenc {
 		c.tryReencrypt()
 	}
-
+	c.rerotateLocked()
 	c.maybeClearPreviousKeyLocked()
 }
 
@@ -485,11 +495,16 @@ func (c *Cluster) applyRemoteRecords(records []model.Record) (accepted []model.R
 	accepted, localWinners, _, persistErr = c.state.ApplyRemote(records)
 
 	for _, r := range accepted {
-		if r.Kind == model.KindNode && r.ID == c.nodeID {
-			c.mu.Lock()
-			c.removed = r.Deleted
-			c.mu.Unlock()
+		if r.Kind != model.KindNode {
+			continue
 		}
+		c.mu.Lock()
+		if r.ID == c.nodeID {
+			c.removed = r.Deleted
+		} else if r.Deleted {
+			c.dropRemovedPeersLocked()
+		}
+		c.mu.Unlock()
 	}
 	if persistErr != nil {
 		c.mu.Lock()
@@ -505,18 +520,21 @@ func (c *Cluster) isPeerRotationPending(nodeID string) bool {
 	return c.rotation != nil && c.rotation.pending[nodeID]
 }
 
-func (c *Cluster) clearPeerRejoinIfConfirmed(nodeID string) {
+// confirmPeerKey anota que un nodo se autenticó con la clave keyID. Solo cuenta si sigue siendo la
+// vigente: entre recibir la petición y llegar aquí pudo empezar otra rotación, y darla por entregada
+// dejaría a ese nodo sin la clave nueva.
+func (c *Cluster) confirmPeerKey(nodeID, keyID string) {
 	c.mu.Lock()
-	ps := c.peerLocked(nodeID)
-	ps.rejoinRequired = false
+	defer c.mu.Unlock()
+	if c.kr.CurrentKeyID() != keyID {
+		return
+	}
+	c.peerLocked(nodeID).rejoinRequired = false
 	if c.rotation != nil {
 		delete(c.rotation.failed, nodeID)
 		delete(c.rotation.pending, nodeID)
-		if !c.rotation.rerotating && len(c.rotation.pending) == 0 && len(c.rotation.failed) == 0 {
-			c.rotation = nil
-		}
+		c.settleRotationLocked()
 	}
-	c.mu.Unlock()
 }
 
 func (c *Cluster) isStarted() bool {
@@ -535,7 +553,11 @@ func (c *Cluster) peerLocked(nodeID string) *peerState {
 }
 
 func (c *Cluster) activePeers() []state.NodeView {
-	nodes := c.state.Snapshot().Nodes()
+	return c.activePeersOf(c.state.Snapshot())
+}
+
+func (c *Cluster) activePeersOf(snap *state.Snapshot) []state.NodeView {
+	nodes := snap.Nodes()
 	out := make([]state.NodeView, 0, len(nodes))
 	for _, nv := range nodes {
 		if nv.Record.ID == c.nodeID {

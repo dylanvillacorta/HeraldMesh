@@ -206,13 +206,17 @@ func (b *syncBuffer) String() string {
 }
 
 type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	live bool // sigue a time.Now, que en una burbuja de synctest es el tiempo simulado
 }
 
 func (fc *fakeClock) Now() time.Time {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	if fc.live {
+		return time.Now()
+	}
 	return fc.now
 }
 
@@ -235,7 +239,9 @@ type simNetwork struct {
 	blocked      map[string]bool // "from->to"
 	dropAll      map[string]bool // nodeID -> dropped
 	intercept    func(req *http.Request) (*http.Response, bool)
+	loseResponse func(req *http.Request) bool // la petición se atiende, pero la respuesta no vuelve
 	dateOverride map[string]time.Time
+	keysSeen     map[string]map[string]bool // nodeID -> key_id que ha tenido al atender peticiones
 }
 
 func newSimNetwork() *simNetwork {
@@ -244,7 +250,23 @@ func newSimNetwork() *simNetwork {
 		blocked:      make(map[string]bool),
 		dropAll:      make(map[string]bool),
 		dateOverride: make(map[string]time.Time),
+		keysSeen:     make(map[string]map[string]bool),
 	}
+}
+
+func (n *simNetwork) noteKey(id, keyID string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.keysSeen[id] == nil {
+		n.keysSeen[id] = make(map[string]bool)
+	}
+	n.keysSeen[id][keyID] = true
+}
+
+func (n *simNetwork) hasSeenKey(id, keyID string) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.keysSeen[id][keyID]
 }
 
 func (n *simNetwork) add(node *testNode) {
@@ -283,13 +305,16 @@ func (n *simNetwork) clientFor(fromID string) *http.Client {
 			if req.Context().Err() != nil {
 				return nil, req.Context().Err()
 			}
+			// intercept puede esperar: se llama sin el candado para no bloquear los cambios de la red.
 			n.mu.RLock()
-			if n.intercept != nil {
-				if resp, handled := n.intercept(req); handled {
-					n.mu.RUnlock()
+			intercept, loseResponse := n.intercept, n.loseResponse
+			n.mu.RUnlock()
+			if intercept != nil {
+				if resp, handled := intercept(req); handled {
 					return resp, nil
 				}
 			}
+			n.mu.RLock()
 			targetID := req.URL.Hostname()
 			if n.dropAll[fromID] || n.dropAll[targetID] || n.blocked[fromID+"->"+targetID] {
 				n.mu.RUnlock()
@@ -309,6 +334,10 @@ func (n *simNetwork) clientFor(fromID string) *http.Client {
 				rec.Header().Set("Date", target.clock.Now().UTC().Format(http.TimeFormat))
 			}
 			target.mux.ServeHTTP(rec, req)
+			n.noteKey(targetID, target.kr.CurrentKeyID())
+			if loseResponse != nil && loseResponse(req) {
+				return nil, fmt.Errorf("respuesta perdida de %s a %s", targetID, fromID)
+			}
 			res := rec.Result()
 			return res, nil
 		}),
@@ -445,6 +474,85 @@ func newTestClusterNodes(t *testing.T, ids ...string) (*simNetwork, []*testNode,
 		})
 	}
 	return net, nodes, clusterKey
+}
+
+// useLiveClocks hace que los nodos sigan a time.Now (el tiempo simulado dentro de synctest).
+func useLiveClocks(nodes ...*testNode) {
+	for _, tn := range nodes {
+		tn.clock.mu.Lock()
+		tn.clock.live = true
+		tn.clock.mu.Unlock()
+		tn.cl.startedAt = time.Now().UTC().Truncate(time.Millisecond)
+	}
+}
+
+// restartTestNode detiene un nodo y lo vuelve a crear solo con lo que hay en su disco, como un
+// arranque nuevo del proceso. Devuelve el nodo nuevo, aún sin Start; el anterior deja de usarse.
+func restartTestNode(t *testing.T, net *simNetwork, tn *testNode) *testNode {
+	t.Helper()
+	tn.cl.Stop()
+	if err := tn.st.Close(); err != nil {
+		t.Fatalf("%s: cerrar almacén: %v", tn.id, err)
+	}
+	kr, err := keyring.LoadFile(filepath.Join(tn.dir, keyring.FileName))
+	if err != nil {
+		t.Fatalf("%s: leer cluster.key al reiniciar: %v", tn.id, err)
+	}
+	if err := store.CheckConsistency(tn.dir, kr); err != nil {
+		t.Fatalf("%s: el nodo no podría arrancar con lo que hay en disco: %v", tn.id, err)
+	}
+	st, err := store.Open(store.Options{Path: filepath.Join(tn.dir, store.DBFileName), Keyring: kr, Now: tn.clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	recs, err := st.LoadRecords()
+	if err != nil {
+		t.Fatalf("%s: cargar registros al reiniciar: %v", tn.id, err)
+	}
+	local, _, err := st.LoadLocal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := kr.Decrypt("local", local.PrivateKeyEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := state.New(tn.id, st, recs, tn.clock.Now)
+	cl, err := New(Options{
+		NodeID:              tn.id,
+		Keyring:             kr,
+		KeyPath:             filepath.Join(tn.dir, keyring.FileName),
+		PrivateKey:          priv,
+		State:               cfg,
+		Store:               st,
+		HTTPClient:          net.clientFor(tn.id),
+		Now:                 tn.clock.Now,
+		StartedAt:           tn.clock.Now().Truncate(time.Millisecond),
+		DigestInterval:      tn.cl.digestInterval,
+		RotateRetryInterval: tn.cl.rotateRetryInterval,
+		RotateMaxDuration:   tn.cl.rotateMaxDuration,
+		PreviousKeyTTL:      tn.cl.previousKeyTTL,
+		RequestTimeout:      tn.cl.requestTimeout,
+		NotifyTimeout:       tn.cl.notifyTimeout,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Stop)
+	if err := cl.RecoverIfNeeded(); err != nil {
+		t.Fatalf("%s: RecoverIfNeeded al reiniciar: %v", tn.id, err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/sync", cl)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	fresh := &testNode{
+		id: tn.id, url: tn.url, dir: tn.dir, keyPath: cl.keyPath,
+		kr: kr, st: st, cfg: cfg, cl: cl, priv: priv, pub: tn.pub,
+		clock: tn.clock, logs: tn.logs, mux: mux,
+	}
+	net.add(fresh)
+	return fresh
 }
 
 func postRawEnvelope(t *testing.T, target *testNode, env Envelope) *http.Response {

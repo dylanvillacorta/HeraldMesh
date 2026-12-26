@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -239,8 +240,9 @@ func TestQA5_ClearPreviousRequiresReencryptedAndBlocksNewRotation(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Hacer fallar escrituras en SQLite durante el recifrado (simula fallo de disco en ReencryptAll).
-	// Como el fallo ocurre al iniciar la rotación, simulamos: guardar key2+key1 en n1 con fila vieja sin recifrar.
+	// Hacer fallar el recifrado y dejar key2+key1 en n1 con una fila cifrada con la vieja.
+	dbPath := filepath.Join(n1.dir, "heraldmesh.db")
+	setDestUpdateTrigger(t, dbPath, true)
 	key2, _ := keyring.GenerateClusterKey()
 	if _, err := n1.kr.Rotate(2, "n1", key2); err != nil {
 		t.Fatal(err)
@@ -252,14 +254,22 @@ func TestQA5_ClearPreviousRequiresReencryptedAndBlocksNewRotation(t *testing.T) 
 		t.Fatalf("preparación: esperaba NeedsReencrypt=true, got=%v err=%v", needs, err)
 	}
 
-	// Intentar iniciar otra rotación mientras queda algo sin recifrar debe fallar.
-	if _, err := n1.cl.RemoveNode(context.Background(), "n3"); err == nil {
-		t.Fatal("QA#5: no debe iniciarse otra rotación mientras NeedsReencrypt sea true")
+	// Mientras no se pueda recifrar, no debe iniciarse otra rotación.
+	if _, err := n1.cl.RemoveNode(context.Background(), "n3"); !errors.Is(err, ErrReencryptPending) {
+		t.Fatalf("QA#5: esperaba ErrReencryptPending mientras no se puede recifrar, obtuve %v", err)
 	}
 	// Intentar clearPreviousKey directamente tampoco debe borrar la clave anterior.
 	n1.cl.clearPreviousKey()
 	if !n1.kr.HasPrevious() {
 		t.Fatal("QA#5: clearPreviousKey borró la clave anterior pese a quedar datos sin recifrar")
+	}
+	// Con el disco recuperado, la misma orden recifra primero y sigue.
+	setDestUpdateTrigger(t, dbPath, false)
+	if _, err := n1.cl.RemoveNode(context.Background(), "n3"); err != nil {
+		t.Fatalf("QA#5: con el disco recuperado RemoveNode debe recifrar y rotar: %v", err)
+	}
+	if _, err := n1.st.LoadRecords(); err != nil {
+		t.Fatalf("QA#5: secretos ilegibles tras rotar: %v", err)
 	}
 	_ = n2
 }
@@ -658,20 +668,27 @@ func TestQA17_ClockSkewPrefersEnvelopeTimestamp(t *testing.T) {
 	}
 }
 
+// blockingReader cuenta cuántos cuerpos se están leyendo. Se descuenta al devolver EOF, antes de que
+// el servidor pueda ceder el turno, para no contar a la vez al que acaba y al que empieza.
 type blockingReader struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
-	done    bool
+	active, maxActive *atomic.Int32
+	release           chan struct{}
+	started, sent     bool
 }
 
 func (br *blockingReader) Read(p []byte) (int, error) {
-	br.once.Do(func() { close(br.started) })
+	if !br.started {
+		br.started = true
+		cur := br.active.Add(1)
+		for prev := br.maxActive.Load(); cur > prev && !br.maxActive.CompareAndSwap(prev, cur); prev = br.maxActive.Load() {
+		}
+	}
 	<-br.release
-	if br.done {
+	if br.sent {
+		br.active.Add(-1)
 		return 0, io.EOF
 	}
-	br.done = true
+	br.sent = true
 	return copy(p, `{}`), nil
 }
 
@@ -685,37 +702,12 @@ func TestQA18_LargeUnauthenticatedBodyConcurrencyLimit(t *testing.T) {
 	var active atomic.Int32
 	var maxActive atomic.Int32
 	release := make(chan struct{})
-	readers := make([]*blockingReader, total)
 	var wg sync.WaitGroup
 
-	for i := range total {
-		br := &blockingReader{started: make(chan struct{}), release: release}
-		readers[i] = br
-		req := httptest.NewRequest(http.MethodPost, "https://n1/sync", br)
+	for range total {
+		req := httptest.NewRequest(http.MethodPost, "https://n1/sync", &blockingReader{active: &active, maxActive: &maxActive, release: release})
 		req.ContentLength = -1 // longitud desconocida (C10)
-		wg.Add(1)
-		go func(r *http.Request, b *blockingReader) {
-			defer wg.Done()
-			done := make(chan struct{})
-			go func() {
-				select {
-				case <-b.started:
-					cur := active.Add(1)
-					for {
-						prev := maxActive.Load()
-						if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
-							break
-						}
-					}
-					<-done
-					active.Add(-1)
-				case <-done:
-				}
-			}()
-			rec := httptest.NewRecorder()
-			n1.cl.ServeHTTP(rec, r)
-			close(done)
-		}(req, br)
+		wg.Go(func() { n1.cl.ServeHTTP(httptest.NewRecorder(), req) })
 	}
 
 	// Dar un instante para que todas las goroutines lleguen al semáforo/Read.

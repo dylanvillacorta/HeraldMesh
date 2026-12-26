@@ -56,7 +56,7 @@ func (c *Cluster) Status() ClusterStatus {
 	reencryptErr := c.reencryptErr
 	pendingRot := make(map[string]bool)
 	var rotStatus *RotationStatus
-	if c.rotation != nil && (len(c.rotation.pending) > 0 || len(c.rotation.failed) > 0) {
+	if c.rotation != nil && (c.rotation.rerotating || len(c.rotation.pending) > 0 || len(c.rotation.failed) > 0) {
 		rs := c.rotationSnapshotLocked(c.rotation)
 		rotStatus = &rs
 		for pid := range c.rotation.pending {
