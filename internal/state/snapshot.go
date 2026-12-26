@@ -276,8 +276,7 @@ func (s *Snapshot) DestinationsFor(tokenID, category string) []DestinationView {
 }
 
 // EnabledNodesCircular devuelve los nodos habilitados ordenados por ID en orden
-// circular empezando después de fromNodeID (L5). Si fromNodeID no está en la
-// lista, devuelve todos los nodos habilitados ordenados por ID.
+// circular empezando después de fromNodeID (L5), aunque ese nodo ya no esté habilitado.
 func (s *Snapshot) EnabledNodesCircular(fromNodeID string) []NodeView {
 	n := len(s.sortedNodes)
 	if n == 0 {
@@ -292,8 +291,13 @@ func (s *Snapshot) EnabledNodesCircular(fromNodeID string) []NodeView {
 	}
 	out := make([]NodeView, 0, n)
 	if start == -1 {
-		for _, nv := range s.sortedNodes {
-			out = append(out, cloneNodeView(nv))
+		// Un dueño deshabilitado o retirado no está en la lista (N16).
+		first := 0
+		for first < n && s.sortedNodes[first].Record.ID < fromNodeID {
+			first++
+		}
+		for i := range n {
+			out = append(out, cloneNodeView(s.sortedNodes[(first+i)%n]))
 		}
 		return out
 	}

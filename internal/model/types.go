@@ -350,6 +350,9 @@ type Delivery struct {
 	LastError     *string        `json:"last_error"`
 	TriedBy       []string       `json:"tried_by"`
 	UpdatedAt     string         `json:"updated_at"`
+	// Turn es el turno del mensaje al que pertenece este estado (L4, L10).
+	// No viaja en JSON; se persiste en SQLite para sobrevivir reinicios.
+	Turn int `json:"-"`
 }
 
 // Clone devuelve una copia profunda de la entrega.

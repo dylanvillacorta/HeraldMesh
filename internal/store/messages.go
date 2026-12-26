@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,12 +49,16 @@ ORDER BY m.created_at ASC`)
 		return nil, fmt.Errorf("iterar mensajes pendientes: %w", err)
 	}
 
+	ids := make([]string, len(msgs))
 	for i := range msgs {
-		dels, err := s.loadDeliveries(msgs[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		msgs[i].Deliveries = dels
+		ids[i] = msgs[i].ID
+	}
+	dels, err := s.loadDeliveries(ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range msgs {
+		msgs[i].Deliveries = nonNilDeliveries(dels[msgs[i].ID])
 	}
 	return msgs, nil
 }
@@ -85,12 +90,16 @@ ORDER BY created_at DESC`, sinceStr)
 		return nil, fmt.Errorf("iterar claves recientes: %w", err)
 	}
 
+	ids := make([]string, len(out))
 	for i := range out {
-		dels, err := s.loadDeliveries(out[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		out[i].Deliveries = dels
+		ids[i] = out[i].ID
+	}
+	dels, err := s.loadDeliveries(ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Deliveries = nonNilDeliveries(dels[out[i].ID])
 	}
 	return out, nil
 }
@@ -120,41 +129,58 @@ FROM messages WHERE id = ?`, id).Scan(
 	m.Message = p.Message
 	m.Category = p.Category
 
-	dels, err := s.loadDeliveries(m.ID)
+	dels, err := s.loadDeliveries([]string{m.ID})
 	if err != nil {
 		return model.Message{}, false, err
 	}
-	m.Deliveries = dels
+	m.Deliveries = nonNilDeliveries(dels[m.ID])
 	return m, true, nil
 }
 
-func (s *Store) loadDeliveries(messageID string) ([]model.Delivery, error) {
-	out := []model.Delivery{}
-	err := s.queryRows(`
-SELECT destination_id, status, attempts, next_at, last_error, tried_by, updated_at
-FROM deliveries WHERE message_id = ? ORDER BY destination_id ASC`, func(r *sql.Rows) error {
-		var d model.Delivery
-		var statusStr, triedJSON string
-		var lastErr sql.NullString
-		if err := r.Scan(&d.DestinationID, &statusStr, &d.Attempts, &d.NextAt, &lastErr, &triedJSON, &d.UpdatedAt); err != nil {
-			return err
+// loadDeliveries carga de una vez las entregas de varios mensajes, por ID de mensaje y
+// ordenadas por destino, para que el número de consultas no crezca con la página.
+func (s *Store) loadDeliveries(messageIDs []string) (map[string][]model.Delivery, error) {
+	const maxIDs = 500
+	out := make(map[string][]model.Delivery, len(messageIDs))
+	for ids := range slices.Chunk(messageIDs, maxIDs) {
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
 		}
-		d.Status = model.DeliveryStatus(statusStr)
-		if lastErr.Valid {
-			le := lastErr.String
-			d.LastError = &le
+		err := s.queryRows(`
+SELECT message_id, destination_id, status, attempts, next_at, last_error, tried_by, updated_at, `+s.deliveryTurn+`
+FROM deliveries WHERE message_id IN (?`+strings.Repeat(`, ?`, len(ids)-1)+`)
+ORDER BY message_id, destination_id`, func(r *sql.Rows) error {
+			var d model.Delivery
+			var messageID, statusStr, triedJSON string
+			var lastErr sql.NullString
+			if err := r.Scan(&messageID, &d.DestinationID, &statusStr, &d.Attempts, &d.NextAt, &lastErr, &triedJSON, &d.UpdatedAt, &d.Turn); err != nil {
+				return err
+			}
+			d.Status = model.DeliveryStatus(statusStr)
+			if lastErr.Valid {
+				le := lastErr.String
+				d.LastError = &le
+			}
+			_ = json.Unmarshal([]byte(triedJSON), &d.TriedBy)
+			if d.TriedBy == nil {
+				d.TriedBy = []string{}
+			}
+			out[messageID] = append(out[messageID], d)
+			return nil
+		}, args...)
+		if err != nil {
+			return nil, fmt.Errorf("cargar entregas de %d mensajes: %w", len(ids), err)
 		}
-		_ = json.Unmarshal([]byte(triedJSON), &d.TriedBy)
-		if d.TriedBy == nil {
-			d.TriedBy = []string{}
-		}
-		out = append(out, d)
-		return nil
-	}, messageID)
-	if err != nil {
-		return nil, fmt.Errorf("cargar entregas de %s: %w", messageID, err)
 	}
 	return out, nil
+}
+
+func nonNilDeliveries(in []model.Delivery) []model.Delivery {
+	if in == nil {
+		return []model.Delivery{}
+	}
+	return in
 }
 
 // ListMessages devuelve una página del historial ordenada del más nuevo al más
@@ -258,13 +284,17 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 		cur := last.CreatedAt + "|" + last.ID
 		next = &cur
 	}
+	ids := make([]string, len(items))
 	for i := range items {
-		dels, err := s.loadDeliveries(items[i].ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		items[i].Deliveries = dels
-		m := model.Message{Deliveries: dels}
+		ids[i] = items[i].ID
+	}
+	dels, err := s.loadDeliveries(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range items {
+		items[i].Deliveries = nonNilDeliveries(dels[items[i].ID])
+		m := model.Message{Deliveries: items[i].Deliveries}
 		items[i].Status = string(m.Status())
 	}
 	return items, next, nil
