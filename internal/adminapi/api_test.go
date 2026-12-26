@@ -101,6 +101,58 @@ func TestOrigin_P4(t *testing.T) {
 	}
 }
 
+// P4: con un nombre que no sea localhost no se atiende nada, tampoco al leer: así una página ajena no
+// puede hacer que su dominio apunte al panel.
+func TestHost_P4(t *testing.T) {
+	t.Parallel()
+	const bad = "panel.malo.com:8081"
+	withHost := func(host string) callOption {
+		return func(c *call) {
+			c.host = host
+			if c.header.Get("Origin") != "" {
+				c.header.Set("Origin", "http://"+host)
+			}
+		}
+	}
+	n := startNode(t, "n1")
+	for _, rt := range routes {
+		n.do(rt.method, rt.path(), object{}, withHost(bad)).wantError(http.StatusForbidden, "bad_origin", "")
+	}
+	for _, path := range []string{"/", "/index.html", "/assets/no-existe.js", "/api", "/api/no-existe"} {
+		for _, method := range []string{"GET", "HEAD", "OPTIONS", "POST"} {
+			n.do(method, path, nil, withHost(bad)).wantError(http.StatusForbidden, "bad_origin", "")
+		}
+	}
+
+	for host, want := range map[string]int{
+		"localhost": 200, "LocalHost:8081": 200, "127.0.0.1": 200, "127.0.0.1:8081": 200, "10.0.0.7:80": 200,
+		"[::1]": 200, "[::1]:8081": 200, "[fd00::7]:8081": 200,
+		"": 403, ":8081": 403, "panel": 403, "localhost.malo.com": 403, "malo.localhost:8081": 403,
+		"127.0.0.1.malo.com:8081": 403, "127.0.0.1.nip.io": 403, "[malo.com]:8081": 403, "127.0.0.1@malo.com": 403,
+	} {
+		if got := n.do("GET", "/api/session", nil, withHost(host)); got.status != want {
+			t.Errorf("Host %q: código %d, se esperaba %d", host, got.status, want)
+		}
+	}
+
+	// Se rechaza antes de contar el intento: si no, cualquier página podría bloquear el acceso.
+	login := object{"username": testUser, "password": "contraseña equivocada"}
+	for range 2 * maxFailedLogins {
+		n.do("POST", "/api/login", login, noSession, withHost(bad)).wantError(http.StatusForbidden, "bad_origin", "")
+	}
+	n.login()
+
+	u := startUnconfigured(t, "n1")
+	code := u.setup.CurrentCode()
+	for range 2 * setup.MaxFailedCodeAttempts {
+		u.do("POST", "/api/setup", object{"code": "MALO-0000", "mode": "create"}, withHost(bad)).
+			wantError(http.StatusForbidden, "bad_origin", "")
+	}
+	if u.setup.CurrentCode() != code {
+		t.Error("los intentos desde otro nombre cambiaron el código")
+	}
+}
+
 func TestUnknownRoutes(t *testing.T) {
 	t.Parallel()
 	n := startNode(t, "n1")

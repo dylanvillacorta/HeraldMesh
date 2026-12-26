@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	panelHost    = "panel.test:8081"
+	panelHost    = "127.0.0.1:8081"
 	panelOrigin  = "http://" + panelHost
 	testUser     = "operador"
 	testPassword = "una contraseña larga"

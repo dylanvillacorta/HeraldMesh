@@ -34,6 +34,8 @@ func (e *apiError) Unwrap() error { return e.cause }
 var (
 	errBadOrigin = &apiError{status: http.StatusForbidden, code: "bad_origin",
 		message: "La petición no viene del propio panel. Abre el panel desde su dirección y vuelve a intentarlo."}
+	errBadHost = &apiError{status: http.StatusForbidden, code: "bad_origin",
+		message: "El panel solo se abre con localhost o con una dirección IP, no con otro nombre. Cambia la dirección en el navegador."}
 	errUnauthorized = &apiError{status: http.StatusUnauthorized, code: "unauthorized",
 		message: "Tu sesión no existe o ha caducado. Inicia sesión de nuevo."}
 	errNotConfigured = &apiError{status: http.StatusConflict, code: "not_configured",

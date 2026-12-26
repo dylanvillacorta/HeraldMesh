@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -52,6 +53,10 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.Set("Cache-Control", "no-store")
 	}
 	// P4: antes que nada, también en /api/setup y /api/login.
+	if !allowedHost(r.Host) {
+		s.writeError(w, r, "", errBadHost)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
 		s.writeError(w, r, "", errBadOrigin)
 		return
@@ -61,6 +66,17 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.panel.ServeHTTP(w, r)
+}
+
+// allowedHost indica si Host es localhost o una IP literal (P4). Un nombre puede ser de una página ajena
+// que lo haga apuntar al panel; el navegador la trataría como el mismo origen, también al leer.
+func allowedHost(hostport string) bool {
+	host, _ := splitHostPort(hostport, "")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 // sameOrigin comprueba que haya una única cabecera Origin con el mismo host y
