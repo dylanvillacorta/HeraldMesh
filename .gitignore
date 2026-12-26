@@ -1,0 +1,26 @@
+# Binarios y artefactos de compilación
+/dist/
+/heraldmesh
+/heraldmesh.exe
+*.tar.gz
+*.zip
+SHA256SUMS
+
+# Node y panel compilado
+node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+
+# Datos locales y secretos
+/data/
+*.db
+*.db-wal
+*.db-shm
+cluster.key
+.wrangler/
+
+# Temporales y sistema operativo
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
