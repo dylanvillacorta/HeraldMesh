@@ -711,3 +711,5 @@ func (n *testNode) newConflict(name string) string {
 	}
 	return id
 }
+
+func jsonText(v any) string { return string(must(json.Marshal(v))) }
