@@ -163,6 +163,8 @@ type testNode struct {
 	handler http.Handler
 	cookie  string
 
+	conflicts int
+
 	secretsMu   sync.Mutex
 	secrets     []string // ni en respuestas ni en registros
 	logsSecrets []string // solo prohibidos en registros (G2)
@@ -666,10 +668,7 @@ func (n *testNode) newToken(clientID string) string {
 
 func (n *testNode) newTelegram(name string) string {
 	n.t.Helper()
-	return n.do("POST", "/api/destinations", object{
-		"name": name, "type": "telegram",
-		"config": object{"chat_id": "-1001234"}, "secrets": object{"bot_token": testBotToken},
-	}).want(http.StatusCreated).object()["id"].(string)
+	return n.do("POST", "/api/destinations", telegramBody(name)).want(http.StatusCreated).object()["id"].(string)
 }
 
 func (n *testNode) setRoutes(tokenID, category string, destinations ...string) []object {
@@ -688,4 +687,27 @@ func (n *testNode) invite(id string) string {
 		want(http.StatusCreated).object()["code"].(string)
 	n.addSecrets(code)
 	return code
+}
+
+func telegramBody(name string) object {
+	return object{
+		"name": name, "type": "telegram",
+		"config": object{"chat_id": "-1001234"}, "secrets": object{"bot_token": testBotToken},
+	}
+}
+
+// newConflict deja un cambio descartado en la lista (R8) y devuelve su ID.
+func (n *testNode) newConflict(name string) string {
+	n.t.Helper()
+	n.conflicts++
+	id := fmt.Sprintf("conflicto-%d", n.conflicts)
+	if err := n.rt().Store.SaveConflict(model.Conflict{
+		ID: id, Kind: model.KindClient, RecordID: must(model.GenerateID(model.KindClient)), Name: "Servidores",
+		WinnerNode: "n2", WinnerVersion: 3, LoserNode: "n1", LoserVersion: 3,
+		Discarded:  object{"name": name, "enabled": true},
+		DetectedAt: model.FormatTime(n.clock.Now()),
+	}); err != nil {
+		n.t.Fatal(err)
+	}
+	return id
 }
