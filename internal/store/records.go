@@ -531,6 +531,19 @@ func (s *Store) ListInvites() ([]model.Invite, error) {
 	return out, nil
 }
 
+// DeleteUnusedInvites borra las invitaciones sin usar (p. ej. al reiniciar, N3).
+func (s *Store) DeleteUnusedInvites() error {
+	if s.IsReadOnly() {
+		return ErrReadOnly
+	}
+	_, err := s.db.Exec(`DELETE FROM invites WHERE used_at IS NULL`)
+	if err != nil {
+		err = fmt.Errorf("borrar invitaciones sin usar: %w", err)
+	}
+	s.trackDiskResult(err)
+	return err
+}
+
 // DeleteInvite borra las invitaciones pendientes de un nodo.
 func (s *Store) DeleteInvite(nodeID string) error {
 	if s.IsReadOnly() {
@@ -547,21 +560,63 @@ func (s *Store) DeleteInvite(nodeID string) error {
 // MarkInviteUsed marca una invitación como usada de forma atómica si aún no se
 // usó y no ha caducado (N4).
 func (s *Store) MarkInviteUsed(secretHash string, now time.Time) (bool, error) {
+	_, ok, err := s.ConsumeInvite(secretHash, now)
+	return ok, err
+}
+
+// ConsumeInvite valida y marca una invitación como usada en una sola transacción
+// SQLite si aún no se usó y no ha caducado (N4). Devuelve la invitación consumida.
+func (s *Store) ConsumeInvite(secretHash string, now time.Time) (model.Invite, bool, error) {
 	if s.IsReadOnly() {
-		return false, ErrReadOnly
+		return model.Invite{}, false, ErrReadOnly
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		err = fmt.Errorf("iniciar transacción de invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var inv model.Invite
+	var used sql.NullString
+	err = tx.QueryRow(`SELECT secret_hash, node_id, url, expires_at, used_at FROM invites WHERE secret_hash = ?`, secretHash).
+		Scan(&inv.SecretHash, &inv.NodeID, &inv.URL, &inv.ExpiresAt, &used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Invite{}, false, nil
+	}
+	if err != nil {
+		err = fmt.Errorf("leer invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	if used.Valid {
+		return model.Invite{}, false, nil
 	}
 	nowStr := model.FormatTime(now)
-	res, err := s.db.Exec(`UPDATE invites SET used_at = ? WHERE secret_hash = ? AND used_at IS NULL AND expires_at > ?`,
+	if inv.ExpiresAt <= nowStr {
+		return model.Invite{}, false, nil
+	}
+	res, err := tx.Exec(`UPDATE invites SET used_at = ? WHERE secret_hash = ? AND used_at IS NULL AND expires_at > ?`,
 		nowStr, secretHash, nowStr,
 	)
 	if err != nil {
 		err = fmt.Errorf("marcar invitación usada: %w", err)
 		s.trackDiskResult(err)
-		return false, err
+		return model.Invite{}, false, err
 	}
-	s.trackDiskResult(nil)
 	n, _ := res.RowsAffected()
-	return n == 1, nil
+	if n != 1 {
+		return model.Invite{}, false, nil
+	}
+	if err := tx.Commit(); err != nil {
+		err = fmt.Errorf("confirmar uso de invitación: %w", err)
+		s.trackDiskResult(err)
+		return model.Invite{}, false, err
+	}
+	inv.UsedAt = &nowStr
+	s.trackDiskResult(nil)
+	return inv, true, nil
 }
 
 // SaveSession guarda una sesión local del panel (P3).
@@ -726,10 +781,13 @@ func (s *Store) NeedsReencrypt() (bool, error) {
 		return false, nil
 	}
 	var privEnc string
-	if err := s.db.QueryRow(`SELECT private_key_enc FROM local WHERE id = 1`).Scan(&privEnc); err == nil {
+	err := s.db.QueryRow(`SELECT private_key_enc FROM local WHERE id = 1`).Scan(&privEnc)
+	if err == nil {
 		if kr.NeedsReencrypt(privEnc) {
 			return true, nil
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("comprobar clave privada pendiente de recifrado: %w", err)
 	}
 	var count int
 	prefix := kr.CurrentKeyID() + ":%"
