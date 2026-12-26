@@ -86,7 +86,8 @@ function Invoke-Native {
   }
   return [PSCustomObject]@{
     Code   = $code
-    Output = (($out | ForEach-Object { $_.ToString() }) -join "`n").Trim()
+    # En 5.1 una línea vacía de stderr llega como el nombre de la excepción.
+    Output = (($out | ForEach-Object { $_.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '' }) -join "`n").Trim()
   }
 }
 

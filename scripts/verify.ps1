@@ -204,7 +204,7 @@ go test -race ./...
       $image `
       sh -c "echo $b64 | base64 -d | sh" 2>&1
     $code = $LASTEXITCODE
-    foreach ($item in $out) { $lines.Add($item.ToString()) }
+    foreach ($item in $out) { $lines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
     if ($code -ne 0) {
       $status = 'failed'
       $errMsg = "Código de salida: $code"
@@ -252,7 +252,7 @@ $panelJob = Start-Job -Name 'panel' -ArgumentList $RepoRoot, (Join-Path $LogsDir
         $global:LASTEXITCODE = 0
         $out = & npm @($cmd.Args) 2>&1
         $code = $LASTEXITCODE
-        foreach ($item in $out) { $lines.Add($item.ToString()) }
+        foreach ($item in $out) { $lines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
         if ($code -ne 0) {
           $status = 'failed'
           $errMsg = "$($cmd.Label) salió con $code"
@@ -306,7 +306,7 @@ $workerJob = Start-Job -Name 'worker' -ArgumentList $RepoRoot, (Join-Path $LogsD
       $global:LASTEXITCODE = 0
       $out = & node --test 2>&1
       $code = $LASTEXITCODE
-      foreach ($item in $out) { $lines.Add($item.ToString()) }
+      foreach ($item in $out) { $lines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
       if ($code -ne 0) {
         $status = 'failed'
         $errMsg = "$($target.Label) node --test salió con $code"
@@ -364,7 +364,7 @@ if (-not $parallelFailed) {
     $global:LASTEXITCODE = 0
     $buildOut = & docker build --build-arg VERSION=dev -t heraldmesh:dev . 2>&1
     $buildCode = $LASTEXITCODE
-    foreach ($item in $buildOut) { $accLines.Add($item.ToString()) }
+    foreach ($item in $buildOut) { $accLines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
     if ($buildCode -ne 0) {
       $acceptanceResult.status = 'failed'
       $acceptanceResult.error = "docker build salió con $buildCode"
@@ -375,7 +375,7 @@ if (-not $parallelFailed) {
       if ($inspectCode -ne 0 -or [string]::IsNullOrWhiteSpace(($inspectOut -join ''))) {
         $acceptanceResult.status = 'failed'
         $acceptanceResult.error = "No se pudo obtener el ID de heraldmesh:dev (salida $inspectCode)"
-        foreach ($item in $inspectOut) { $accLines.Add($item.ToString()) }
+        foreach ($item in $inspectOut) { $accLines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
       } else {
         $imageId = ($inspectOut -join '').Trim()
         $accLines.Add("`n=== go run ./test/acceptance ===")
@@ -384,7 +384,7 @@ if (-not $parallelFailed) {
         $global:LASTEXITCODE = 0
         $runOut = & go run ./test/acceptance -image heraldmesh:dev -logs $accLogsDir 2>&1
         $runCode = $LASTEXITCODE
-        foreach ($item in $runOut) { $accLines.Add($item.ToString()) }
+        foreach ($item in $runOut) { $accLines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
         if ($runCode -ne 0) {
           $acceptanceResult.status = 'failed'
           $acceptanceResult.error = "test/acceptance salió con $runCode"
