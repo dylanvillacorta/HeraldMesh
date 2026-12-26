@@ -364,3 +364,315 @@ func TestConcurrentReadsAndEdits_R11(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestSnapshotImmutability_R11(t *testing.T) {
+	t.Parallel()
+	// R11: modificar los valores devueltos por cualquier consulta de Snapshot
+	// no debe mutar el estado en memoria compartido.
+	st := New("n1", nil, nil, time.Now)
+	cid, _ := model.GenerateID(model.KindClient)
+	tid, _ := model.GenerateID(model.KindToken)
+	did, _ := model.GenerateID(model.KindDestination)
+	rid, _ := model.GenerateID(model.KindRoute)
+	_, prefix, hash, _ := model.GenerateTokenSecret()
+	tgCfg, _ := json.Marshal(model.TelegramConfig{ChatID: "-100123"})
+	u := "https://n1.ejemplo.com"
+	pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+
+	_, _ = st.PutLocal(model.KindNode, "n1", model.NodeData{URL: &u, PublicKey: pub, Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindClient, cid, model.ClientData{Name: "C", Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindToken, tid, model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: 60, Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindDestination, did, model.DestinationData{Name: "D", Type: model.DestinationTelegram, Enabled: true, Config: tgCfg, Secrets: model.DestinationSecrets{BotToken: "tok"}}, false)
+	_, _ = st.PutLocal(model.KindRoute, rid, model.RouteData{TokenID: tid, Category: "a", DestinationID: did}, false)
+
+	snap := st.Snapshot()
+
+	// Intentar mutar TokenByHash.
+	tv, ok := snap.TokenByHash(hash)
+	if !ok {
+		t.Fatal("esperaba encontrar token")
+	}
+	tv.Record.Lineage[0].Version = 999
+	tv.Record.Data[0] = 'X'
+
+	// Intentar mutar DestinationsFor.
+	dests := snap.DestinationsFor(tid, "a")
+	if len(dests) != 1 {
+		t.Fatal("esperaba 1 destino")
+	}
+	dests[0].Record.Lineage[0].Version = 888
+	dests[0].Record.Data[0] = 'Y'
+	dests[0].Data.Config[0] = 'Z'
+
+	// Intentar mutar NodeByID URL.
+	nv, ok := snap.NodeByID("n1")
+	if !ok || nv.Data.URL == nil {
+		t.Fatal("esperaba nodo n1 con URL")
+	}
+	*nv.Data.URL = "https://corrompido.ejemplo.com"
+
+	// Verificar que el snapshot sigue intacto.
+	tv2, _ := snap.TokenByHash(hash)
+	if tv2.Record.Lineage[0].Version != 1 || tv2.Record.Data[0] == 'X' {
+		t.Fatalf("R11: TokenByHash permitió mutar snapshot: %+v", tv2.Record)
+	}
+	dests2 := snap.DestinationsFor(tid, "a")
+	if dests2[0].Record.Lineage[0].Version != 1 || dests2[0].Record.Data[0] == 'Y' || dests2[0].Data.Config[0] == 'Z' {
+		t.Fatalf("R11: DestinationsFor permitió mutar snapshot: cfg=%q lineage=%+v", string(dests2[0].Data.Config), dests2[0].Record.Lineage)
+	}
+	nv2, _ := snap.NodeByID("n1")
+	if *nv2.Data.URL != "https://n1.ejemplo.com" {
+		t.Fatalf("R11: NodeByID permitió mutar URL del snapshot: %q", *nv2.Data.URL)
+	}
+}
+
+func TestMergeTrimmedLineageAndRevoke_R2_R4_R5_R8(t *testing.T) {
+	t.Parallel()
+	// R4, R5, R8: con linajes recortados a 16 pares y una revocación simultánea
+	// frente a ediciones posteriores de versión mucho mayor en otro nodo, el
+	// token no revive y los tres nodos convergen en cualquier orden y repeticiones.
+	tid, _ := model.GenerateID(model.KindToken)
+	cid, _ := model.GenerateID(model.KindClient)
+	_, prefix, hash, _ := model.GenerateTokenSecret()
+	now := "2026-12-26T10:00:00.000Z"
+
+	mkToken := func(ver int64, node string, lin []model.LineageEntry, del bool, rl int) model.Record {
+		d := model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: rl, Enabled: !del}
+		raw, _ := model.MarshalData(d)
+		rec := model.Record{Kind: model.KindToken, ID: tid, Version: ver, NodeID: node, UpdatedAt: now, Deleted: del, Lineage: lin, Data: raw}
+		if del {
+			rec, _ = model.SanitizeTombstone(rec)
+		}
+		return rec
+	}
+
+	// Base v1 -> rama n2 avanza hasta v25 (linaje recortado a 16 pares: v10..v25).
+	linB := []model.LineageEntry{{Version: 1, NodeID: "n1"}}
+	var branchB []model.Record
+	branchB = append(branchB, mkToken(1, "n1", linB, false, 60))
+	for v := int64(2); v <= 25; v++ {
+		linB = model.AppendLineage(linB, model.LineageEntry{Version: v, NodeID: "n2"})
+		branchB = append(branchB, mkToken(v, "n2", linB, false, int(60+v)))
+	}
+	// Rama n1 revoca en v2 (mucho menor que v25).
+	linRev := model.AppendLineage([]model.LineageEntry{{Version: 1, NodeID: "n1"}}, model.LineageEntry{Version: 2, NodeID: "n1"})
+	revoked := mkToken(2, "n1", linRev, true, 60)
+
+	all := append(append([]model.Record{}, branchB...), revoked)
+	rng := rand.New(rand.NewPCG(7, 13))
+	states := [3]*State{New("n1", nil, nil, time.Now), New("n2", nil, nil, time.Now), New("n3", nil, nil, time.Now)}
+	for i := range states {
+		stream := make([]model.Record, 0, len(all)*2)
+		stream = append(stream, all...)
+		stream = append(stream, all...)
+		rng.Shuffle(len(stream), func(a, b int) { stream[a], stream[b] = stream[b], stream[a] })
+		states[i].ApplyRemote(stream)
+	}
+	for i, s := range states {
+		rec, ok := s.Snapshot().Record(model.KindToken, tid)
+		if !ok || !rec.Deleted || rec.Version != 2 || rec.NodeID != "n1" {
+			t.Fatalf("R5 nodo %d: revocación no ganó a v25 con linaje recortado: ok=%v rec=%+v", i, ok, rec)
+		}
+	}
+
+	// R8: reenviar el mismo registro perdedor no debe duplicar conflictos.
+	stC := New("n1", nil, []model.Record{revoked}, time.Now)
+	_, _, c1, _ := stC.ApplyRemote([]model.Record{branchB[len(branchB)-1]})
+	_, _, c2, _ := stC.ApplyRemote([]model.Record{branchB[len(branchB)-1]})
+	if len(c1) != 1 || len(c2) != 1 {
+		t.Fatalf("R8: esperaba 1 conflicto en cada llegada, c1=%d c2=%d", len(c1), len(c2))
+	}
+	if c1[0].ID != c2[0].ID {
+		t.Fatalf("R8: el mismo conflicto debería tener ID idempotente, obtuve %q y %q", c1[0].ID, c2[0].ID)
+	}
+}
+
+func TestApplyRemoteRejectsCorruptAndDedupes_R4_R8(t *testing.T) {
+	t.Parallel()
+	st := New("n1", nil, nil, time.Now)
+	cid, _ := model.GenerateID(model.KindClient)
+
+	// Registro corrupto (NodeID vacío y JSON inválido) no debe contaminar memoria.
+	bad := model.Record{Kind: model.KindClient, ID: cid, Version: 1, NodeID: "", UpdatedAt: model.FormatTime(time.Now()), Data: json.RawMessage(`{bad`)}
+	acc, _, _, _ := st.ApplyRemote([]model.Record{bad})
+	if len(acc) != 0 {
+		t.Fatalf("no debía aceptar registro corrupto: %+v", acc)
+	}
+	if _, ok := st.Snapshot().Record(model.KindClient, cid); ok {
+		t.Fatal("registro corrupto no debía entrar al snapshot")
+	}
+
+	// Múltiples versiones del mismo registro en un solo lote: accepted solo debe reportar el ganador final.
+	d1, _ := model.MarshalData(model.ClientData{Name: "v1", Enabled: true})
+	d2, _ := model.MarshalData(model.ClientData{Name: "v2", Enabled: true})
+	r1 := model.Record{Kind: model.KindClient, ID: cid, Version: 1, NodeID: "n1", UpdatedAt: model.FormatTime(time.Now()), Lineage: []model.LineageEntry{{Version: 1, NodeID: "n1"}}, Data: d1}
+	r2 := model.Record{Kind: model.KindClient, ID: cid, Version: 2, NodeID: "n2", UpdatedAt: model.FormatTime(time.Now()), Lineage: []model.LineageEntry{{Version: 1, NodeID: "n1"}, {Version: 2, NodeID: "n2"}}, Data: d2}
+	acc, _, _, _ = st.ApplyRemote([]model.Record{r1, r2})
+	if len(acc) != 1 || acc[0].Version != 2 {
+		t.Fatalf("accepted debía deduplicar al ganador final (v2), obtuve %+v", acc)
+	}
+
+	// RespondDigest con entradas duplicadas no debe duplicar want.
+	_, want := st.RespondDigest([]model.DigestEntry{
+		{Kind: model.KindClient, ID: "cl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Version: 1, NodeID: "n2"},
+		{Kind: model.KindClient, ID: "cl_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Version: 1, NodeID: "n2"},
+	})
+	if len(want) != 1 {
+		t.Fatalf("RespondDigest no debe duplicar want: %+v", want)
+	}
+}
+
+func TestDeleteTokenAndDestCascadeAndTokenStates_R7_R13(t *testing.T) {
+	t.Parallel()
+	st := New("n1", nil, nil, time.Now)
+	cid, _ := model.GenerateID(model.KindClient)
+	tid, _ := model.GenerateID(model.KindToken)
+	did, _ := model.GenerateID(model.KindDestination)
+	rid1, _ := model.GenerateID(model.KindRoute)
+	rid2, _ := model.GenerateID(model.KindRoute)
+	_, prefix, hash, _ := model.GenerateTokenSecret()
+	tgCfg, _ := json.Marshal(model.TelegramConfig{ChatID: "-100"})
+
+	_, _ = st.PutLocal(model.KindClient, cid, model.ClientData{Name: "C", Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindToken, tid, model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: 60, Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindDestination, did, model.DestinationData{Name: "D", Type: model.DestinationTelegram, Enabled: true, Config: tgCfg, Secrets: model.DestinationSecrets{BotToken: "t"}}, false)
+	_, _ = st.PutLocal(model.KindRoute, rid1, model.RouteData{TokenID: tid, Category: "a", DestinationID: did}, false)
+	_, _ = st.PutLocal(model.KindRoute, rid2, model.RouteData{TokenID: tid, Category: "b", DestinationID: did}, false)
+
+	// R13: pausar token invalida TokenByHash y reactivar lo habilita.
+	_, _ = st.PutLocal(model.KindToken, tid, model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: 60, Enabled: false}, false)
+	if _, ok := st.Snapshot().TokenByHash(hash); ok {
+		t.Fatal("R13: token pausado debe ser inválido")
+	}
+	_, _ = st.PutLocal(model.KindToken, tid, model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: 60, Enabled: true}, false)
+	if _, ok := st.Snapshot().TokenByHash(hash); !ok {
+		t.Fatal("R13: token reactivado debe ser válido")
+	}
+
+	// R7: borrar destino borra sus rutas.
+	changed, err := st.DeleteDestinationCascade(did)
+	if err != nil || len(changed) != 3 {
+		t.Fatalf("R7 DeleteDestinationCascade esperaba 3 cambios, obtuve len=%d err=%v", len(changed), err)
+	}
+	// Crear nuevo destino y ruta para probar DeleteTokenCascade.
+	did2, _ := model.GenerateID(model.KindDestination)
+	rid3, _ := model.GenerateID(model.KindRoute)
+	_, _ = st.PutLocal(model.KindDestination, did2, model.DestinationData{Name: "D2", Type: model.DestinationTelegram, Enabled: true, Config: tgCfg, Secrets: model.DestinationSecrets{BotToken: "t"}}, false)
+	_, _ = st.PutLocal(model.KindRoute, rid3, model.RouteData{TokenID: tid, Category: "c", DestinationID: did2}, false)
+	changed, err = st.DeleteTokenCascade(tid)
+	if err != nil || len(changed) != 2 {
+		t.Fatalf("R7 DeleteTokenCascade esperaba 2 cambios, obtuve len=%d err=%v", len(changed), err)
+	}
+	if _, ok := st.Snapshot().TokenByHash(hash); ok {
+		t.Fatal("R13: token revocado debe ser inválido")
+	}
+}
+
+func TestApplyRemoteValidatesPerRecord_R4(t *testing.T) {
+	t.Parallel()
+	// (3) Un registro remoto con datos inválidos se descarta solo sin impedir guardar los demás.
+	st := New("n1", nil, nil, time.Now)
+	cid, _ := model.GenerateID(model.KindClient)
+	tid, _ := model.GenerateID(model.KindToken)
+	_, prefix, hash, _ := model.GenerateTokenSecret()
+	now := model.FormatTime(time.Now())
+
+	badData, _ := model.MarshalData(model.TokenData{ClientID: cid, Hash: hash, Prefix: prefix, RateLimit: -5, Enabled: true})
+	goodData, _ := model.MarshalData(model.ClientData{Name: "Valido", Enabled: true})
+	badRec := model.Record{Kind: model.KindToken, ID: tid, Version: 1, NodeID: "n2", UpdatedAt: now, Lineage: []model.LineageEntry{{Version: 1, NodeID: "n2"}}, Data: badData}
+	goodRec := model.Record{Kind: model.KindClient, ID: cid, Version: 1, NodeID: "n2", UpdatedAt: now, Lineage: []model.LineageEntry{{Version: 1, NodeID: "n2"}}, Data: goodData}
+
+	acc, _, _, err := st.ApplyRemote([]model.Record{badRec, goodRec})
+	if err != nil {
+		t.Fatalf("error inesperado: %v", err)
+	}
+	if len(acc) != 1 || acc[0].ID != cid {
+		t.Fatalf("esperaba aceptar solo el cliente válido, obtuve %+v", acc)
+	}
+	if _, ok := st.Snapshot().TokenByID(tid); ok {
+		t.Fatal("el token inválido no debía entrar al snapshot")
+	}
+}
+
+func TestPutLocalNoReviveAndEditLocal_R5_R9(t *testing.T) {
+	t.Parallel()
+	// (5) PutBatchLocal no revive un registro borrado (salvo nodos) -> ErrNotFound.
+	// (6) EditLocal recibe la copia vigente dentro del candado.
+	st := New("n1", nil, nil, time.Now)
+	cid, _ := model.GenerateID(model.KindClient)
+	_, err := st.PutLocal(model.KindClient, cid, model.ClientData{Name: "Orig", Enabled: true}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Editar usando EditLocal sobre el estado vigente.
+	updated, err := st.EditLocal(model.KindClient, cid, func(cur model.Record) (any, bool, error) {
+		var d model.ClientData
+		if err := json.Unmarshal(cur.Data, &d); err != nil {
+			return nil, false, err
+		}
+		d.Name = d.Name + "-edit"
+		return d, false, nil
+	})
+	if err != nil || updated.Version != 2 {
+		t.Fatalf("EditLocal falló: rec=%+v err=%v", updated, err)
+	}
+	// Error devuelto por fn no cambia nada.
+	if _, err := st.EditLocal(model.KindClient, cid, func(cur model.Record) (any, bool, error) {
+		return nil, false, errors.New("abortado")
+	}); err == nil {
+		t.Fatal("EditLocal debía propagar error de fn")
+	}
+	// Borrar cliente e intentar revivir con PutLocal -> ErrNotFound.
+	if _, err := st.DeleteClientCascade(cid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutLocal(model.KindClient, cid, model.ClientData{Name: "Revivido", Enabled: true}, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("R5: esperaba ErrNotFound al intentar revivir cliente borrado, obtuve %v", err)
+	}
+	if _, err := st.EditLocal(model.KindClient, cid, func(cur model.Record) (any, bool, error) {
+		return model.ClientData{Name: "X", Enabled: true}, false, nil
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("EditLocal sobre cliente borrado debía devolver ErrNotFound, obtuve %v", err)
+	}
+
+	// Nodos SÍ pueden readmitirse tras borrado (R5 / N7).
+	pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	u := "https://n2.ejemplo.com"
+	_, _ = st.PutLocal(model.KindNode, "n2", model.NodeData{URL: &u, PublicKey: pub, Enabled: true}, false)
+	_, _ = st.PutLocal(model.KindNode, "n2", model.NodeData{URL: &u, PublicKey: pub, Enabled: false}, true)
+	if _, err := st.PutLocal(model.KindNode, "n2", model.NodeData{URL: &u, PublicKey: pub, Enabled: true}, false); err != nil {
+		t.Fatalf("R5: un nodo borrado sí debe poder readmitirse: %v", err)
+	}
+}
+
+func TestTrimmedLineageNoFalseConflict_R8(t *testing.T) {
+	t.Parallel()
+	// (7) R8 con linaje lleno (16): si la versión del perdedor es anterior a la más
+	// vieja conservada en el linaje del ganador, se trata como atraso y no conflicto.
+	cid, _ := model.GenerateID(model.KindClient)
+	now := model.FormatTime(time.Now())
+	mk := func(ver int64, node string, lin []model.LineageEntry, name string) model.Record {
+		raw, _ := model.MarshalData(model.ClientData{Name: name, Enabled: true})
+		return model.Record{Kind: model.KindClient, ID: cid, Version: ver, NodeID: node, UpdatedAt: now, Lineage: lin, Data: raw}
+	}
+
+	lin := []model.LineageEntry{}
+	for v := int64(1); v <= 20; v++ {
+		lin = model.AppendLineage(lin, model.LineageEntry{Version: v, NodeID: "n1"})
+	}
+	// lin tiene v5..v20 (16 entradas).
+	v20 := mk(20, "n1", lin, "v20")
+	v1 := mk(1, "n1", []model.LineageEntry{{Version: 1, NodeID: "n1"}}, "v1")
+	v12Fork := mk(12, "n2", []model.LineageEntry{{Version: 12, NodeID: "n2"}}, "fork")
+
+	st := New("n1", nil, []model.Record{v1}, time.Now)
+	_, _, conflicts, _ := st.ApplyRemote([]model.Record{v20})
+	if len(conflicts) != 0 {
+		t.Fatalf("R8: v1 frente a v20 con linaje lleno (v5..v20) es atraso, no conflicto: %+v", conflicts)
+	}
+	// Una bifurcación v12 de n2 que NO está en el linaje y >= oldest (5) SÍ es conflicto.
+	_, _, conflicts, _ = st.ApplyRemote([]model.Record{v12Fork})
+	if len(conflicts) != 1 {
+		t.Fatalf("R8: bifurcación v12(n2) no presente en el linaje debía generar 1 conflicto, obtuve %d", len(conflicts))
+	}
+}

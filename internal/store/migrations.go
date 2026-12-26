@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_token ON messages(token_id);
 
 CREATE TABLE IF NOT EXISTS deliveries (
@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 	FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
+CREATE INDEX IF NOT EXISTS idx_deliveries_msg_status ON deliveries(message_id, status);
 CREATE INDEX IF NOT EXISTS idx_deliveries_dest ON deliveries(destination_id);
 
 CREATE TABLE IF NOT EXISTS local (

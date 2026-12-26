@@ -188,6 +188,33 @@ func (r Record) HasLineage(version int64, nodeID string) bool {
 	return false
 }
 
+// RecordWins decide si incoming gana frente a existing según R4 y R5.
+// En clientes, tokens, destinos, rutas y administradores un registro borrado
+// gana a uno no borrado aunque tenga versión mayor (R5). En nodos manda solo R4.
+func RecordWins(incoming, existing Record) bool {
+	return RecordWinsMeta(incoming.Kind, incoming.Version, incoming.NodeID, incoming.Deleted,
+		existing.Version, existing.NodeID, existing.Deleted)
+}
+
+// RecordWinsMeta decide si una cabecera entrante gana frente a una existente (R4, R5).
+func RecordWinsMeta(kind Kind, inVer int64, inNode string, inDel bool, exVer int64, exNode string, exDel bool) bool {
+	if kind != KindNode {
+		if inDel && !exDel {
+			return true
+		}
+		if !inDel && exDel {
+			return false
+		}
+	}
+	if inVer != exVer {
+		return inVer > exVer
+	}
+	if inNode != exNode {
+		return inNode > exNode
+	}
+	return inDel && !exDel
+}
+
 // MarshalData serializa v y lo devuelve como json.RawMessage.
 func MarshalData(v any) (json.RawMessage, error) {
 	b, err := json.Marshal(v)
@@ -389,6 +416,9 @@ func (m Message) Counts() (sent, failed, pending int) {
 
 // Status calcula el estado agregado del mensaje (contratos.md 2.5).
 func (m Message) Status() MessageStatus {
+	if len(m.Deliveries) == 0 {
+		return MessagePending
+	}
 	sent, failed, pending := m.Counts()
 	if pending > 0 {
 		return MessagePending

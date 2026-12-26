@@ -171,6 +171,9 @@ func ValidateNodeURL(raw string) error {
 	if host == "" {
 		return &ValidationError{Field: "url", Message: "falta el host en la dirección"}
 	}
+	if strings.HasSuffix(u.Host, ":") {
+		return &ValidationError{Field: "url", Message: "puerto inválido en la dirección"}
+	}
 	if p := u.Port(); p != "" {
 		port, err := strconv.Atoi(p)
 		if err != nil || port < 1 || port > 65535 {
@@ -254,7 +257,7 @@ func ValidateHistoryDays(days int) error {
 
 // ValidateNodeData valida los datos de un registro de nodo.
 func ValidateNodeData(d NodeData, deleted bool) error {
-	if d.URL != nil && *d.URL != "" {
+	if d.URL != nil {
 		if err := ValidateNodeURL(*d.URL); err != nil {
 			return err
 		}
@@ -433,6 +436,17 @@ func ValidateRecordData(rec Record) error {
 	if _, err := ParseTime(rec.UpdatedAt); err != nil {
 		return &ValidationError{Field: "updated_at", Message: "fecha updated_at inválida"}
 	}
+	if len(rec.Lineage) > MaxLineageLen {
+		return &ValidationError{Field: "lineage", Message: fmt.Sprintf("el linaje no puede superar %d entradas", MaxLineageLen)}
+	}
+	for _, entry := range rec.Lineage {
+		if entry.Version < 1 {
+			return &ValidationError{Field: "lineage", Message: "la versión del linaje debe ser mayor o igual que 1"}
+		}
+		if err := ValidateNodeID(entry.NodeID); err != nil {
+			return &ValidationError{Field: "lineage", Message: err.Error()}
+		}
+	}
 	if len(rec.Data) == 0 {
 		return &ValidationError{Field: "data", Message: "faltan los datos del registro"}
 	}
@@ -490,16 +504,22 @@ func SanitizeTombstone(rec Record) (Record, error) {
 	switch rec.Kind {
 	case KindNode:
 		var d NodeData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar nodo para marca de borrado: %w", err)
+		}
 		d.Enabled = false
 		data = d
 	case KindClient:
 		var d ClientData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar cliente para marca de borrado: %w", err)
+		}
 		data = ClientData{Name: d.Name, Enabled: false}
 	case KindToken:
 		var d TokenData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar token para marca de borrado: %w", err)
+		}
 		data = TokenData{
 			ClientID:  d.ClientID,
 			Hash:      "",
@@ -509,7 +529,9 @@ func SanitizeTombstone(rec Record) (Record, error) {
 		}
 	case KindDestination:
 		var d DestinationData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar destino para marca de borrado: %w", err)
+		}
 		data = DestinationData{
 			Name:    d.Name,
 			Type:    d.Type,
@@ -517,11 +539,15 @@ func SanitizeTombstone(rec Record) (Record, error) {
 		}
 	case KindRoute:
 		var d RouteData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar ruta para marca de borrado: %w", err)
+		}
 		data = d
 	case KindAdmin:
 		var d AdminData
-		_ = json.Unmarshal(rec.Data, &d)
+		if err := json.Unmarshal(rec.Data, &d); err != nil {
+			return Record{}, fmt.Errorf("decodificar administrador para marca de borrado: %w", err)
+		}
 		data = AdminData{Username: d.Username, PasswordHash: ""}
 	default:
 		return Record{}, fmt.Errorf("tipo de registro desconocido: %q", rec.Kind)

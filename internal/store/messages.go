@@ -36,7 +36,8 @@ ORDER BY m.created_at ASC`)
 		}
 		p, err := s.decryptPayload(m.ID, payloadEnc)
 		if err != nil {
-			return nil, fmt.Errorf("descifrar mensaje pendiente %s: %w", m.ID, err)
+			s.logger.Error("no se pudo descifrar mensaje pendiente; se omite", "message_id", m.ID, "error", err.Error())
+			continue
 		}
 		m.Title = p.Title
 		m.Message = p.Message
@@ -183,6 +184,19 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 		conds = append(conds, `m.category = ?`)
 		args = append(args, filter.Category)
 	}
+	switch filter.Status {
+	case "":
+	case string(model.MessagePending):
+		conds = append(conds, `(EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status = 'pending') OR NOT EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id))`)
+	case string(model.MessageSent):
+		conds = append(conds, `(EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id) AND NOT EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status != 'sent'))`)
+	case string(model.MessageFailed):
+		conds = append(conds, `(EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id) AND NOT EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status != 'failed'))`)
+	case string(model.MessagePartial):
+		conds = append(conds, `(NOT EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status = 'pending') AND EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status = 'sent') AND EXISTS (SELECT 1 FROM deliveries ds WHERE ds.message_id = m.id AND ds.status = 'failed'))`)
+	default:
+		return []MessageListItem{}, nil, nil
+	}
 	if filter.Before != "" {
 		// Cursor por created_at|id o solo ID.
 		var beforeTime, beforeID string
@@ -210,18 +224,8 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
-	query += ` ORDER BY m.created_at DESC, m.id DESC`
-
-	// Si hay filtro de status, se evalúa en memoria sobre las entregas para mantener consistencia exacta con Message.Status().
-	fetchLimit := limit + 1
-	if filter.Status != "" {
-		fetchLimit = (limit + 1) * 5
-		if fetchLimit < 200 {
-			fetchLimit = 200
-		}
-	}
-	query += ` LIMIT ?`
-	args = append(args, fetchLimit)
+	query += ` ORDER BY m.created_at DESC, m.id DESC LIMIT ?`
+	args = append(args, limit+1)
 
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -247,7 +251,13 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 		return nil, nil, fmt.Errorf("iterar historial: %w", err)
 	}
 
-	filtered := make([]MessageListItem, 0, min(len(items), limit+1))
+	var next *string
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[len(items)-1]
+		cur := last.CreatedAt + "|" + last.ID
+		next = &cur
+	}
 	for i := range items {
 		dels, err := s.loadDeliveries(items[i].ID)
 		if err != nil {
@@ -255,25 +265,9 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 		}
 		items[i].Deliveries = dels
 		m := model.Message{Deliveries: dels}
-		st := string(m.Status())
-		items[i].Status = st
-		if filter.Status != "" && st != filter.Status {
-			continue
-		}
-		filtered = append(filtered, items[i])
-		if len(filtered) > limit {
-			break
-		}
+		items[i].Status = string(m.Status())
 	}
-
-	var next *string
-	if len(filtered) > limit {
-		filtered = filtered[:limit]
-		last := filtered[len(filtered)-1]
-		cur := last.CreatedAt + "|" + last.ID
-		next = &cur
-	}
-	return filtered, next, nil
+	return items, next, nil
 }
 
 // PurgeMessages elimina los mensajes terminados (sin entregas pendientes) cuya
@@ -290,7 +284,10 @@ WHERE created_at < ?
     SELECT 1 FROM deliveries d WHERE d.message_id = messages.id AND d.status = 'pending'
   )`, cutoffStr)
 	if err != nil {
-		return 0, fmt.Errorf("purgar historial: %w", err)
+		err = fmt.Errorf("purgar historial: %w", err)
+		s.trackDiskResult(err)
+		return 0, err
 	}
+	s.trackDiskResult(nil)
 	return res.RowsAffected()
 }

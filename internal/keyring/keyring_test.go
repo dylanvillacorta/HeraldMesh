@@ -186,3 +186,64 @@ func TestX25519WrapUnwrap_C8_N10(t *testing.T) {
 		t.Fatal("receptor alterado debe fallar")
 	}
 }
+
+func TestCorruptedKeyFileAndStrictBase64_C1_C7(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// C1: archivos cluster.key a medio escribir o inválidos deben rechazarse.
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"vacio", ""},
+		{"truncado", `{"format":1,"epoch":1,"rotated_by":"n1","key":"AAAA`},
+		{"formato_invalido", `{"format":2,"epoch":1,"rotated_by":"n1","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","previous":null}`},
+		{"previous_vacio", `{"format":1,"epoch":1,"rotated_by":"n1","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","previous":""}`},
+		{"key_con_salto_linea", `{"format":1,"epoch":1,"rotated_by":"n1","key":"AAAAAAAAAAAAAAAA\nAAAAAAAAAAAAAAAAAAAAAAAAAAA=","previous":null}`},
+	}
+	for _, tc := range cases {
+		p := filepath.Join(dir, tc.name+".key")
+		if err := os.WriteFile(p, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadFile(p); err == nil {
+			t.Errorf("C1 caso %s: LoadFile debía fallar", tc.name)
+		}
+	}
+
+	// DeriveRotateKey debe rechazar secreto compartido de longitud distinta a 32.
+	if _, err := DeriveRotateKey([]byte("corto"), "n1", "n2", 1); err == nil {
+		t.Error("DeriveRotateKey debía rechazar secreto < 32 bytes")
+	}
+
+	// C7: Decrypt debe rechazar base64 con saltos de línea incrustados.
+	k, _ := GenerateClusterKey()
+	kr, err := New(1, "n1", k, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := kr.Encrypt("ds_1", []byte("hola"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCT := ct[:20] + "\n" + ct[20:]
+	if _, err := kr.Decrypt("ds_1", badCT); err == nil {
+		t.Error("C7: Decrypt debía rechazar base64 con salto de línea")
+	}
+
+	// ClearPrevious y CurrentSyncKey / PreviousSyncKey.
+	k2, _ := GenerateClusterKey()
+	if adopted, err := kr.Rotate(2, "n2", k2); err != nil || !adopted {
+		t.Fatalf("Rotate: adopted=%v err=%v", adopted, err)
+	}
+	if _, _, ok, err := kr.PreviousSyncKey("n1"); err != nil || !ok {
+		t.Fatalf("PreviousSyncKey debía devolver ok=true: ok=%v err=%v", ok, err)
+	}
+	kr.ClearPrevious()
+	if kr.HasPrevious() {
+		t.Fatal("ClearPrevious debía limpiar la clave anterior")
+	}
+	if _, _, ok, err := kr.PreviousSyncKey("n1"); err != nil || ok {
+		t.Fatalf("PreviousSyncKey tras ClearPrevious debía devolver ok=false: ok=%v err=%v", ok, err)
+	}
+}

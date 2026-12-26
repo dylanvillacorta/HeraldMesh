@@ -315,3 +315,41 @@ func TestMessageInputsAndIdempotencyKey_M2_M3(t *testing.T) {
 		t.Error("Idempotency-Key vacía debe fallar")
 	}
 }
+
+func TestQARegressions_Model(t *testing.T) {
+	t.Parallel()
+	// N2: puerto vacío tras dos puntos debe fallar.
+	if err := ValidateNodeURL("https://n1.ejemplo.com:"); err == nil {
+		t.Error("N2: URL con puerto vacío tras ':' debía fallar")
+	}
+	// R6: SanitizeTombstone no debe tragar JSON corrupto en silencio.
+	_, err := SanitizeTombstone(Record{
+		Kind: KindClient, ID: "cl_0123456789abcdef0123456789abcdef", Version: 1, NodeID: "n1",
+		UpdatedAt: FormatTime(time.Now()), Data: json.RawMessage(`{no-es-json`),
+	})
+	if err == nil {
+		t.Error("R6: SanitizeTombstone debía fallar con JSON inválido")
+	}
+	// NodeData con URL apuntando a cadena vacía debe fallar.
+	empty := ""
+	if err := ValidateNodeData(NodeData{URL: &empty, Enabled: true}, false); err == nil {
+		t.Error("NodeData con URL='' debía fallar (ausente debe ser nil)")
+	}
+	// Message sin entregas no está enviado.
+	if st := (Message{Deliveries: nil}).Status(); st == MessageSent {
+		t.Errorf("mensaje sin entregas no debe reportarse como sent, obtuve %q", st)
+	}
+	// R2: ValidateRecordData debe rechazar linaje más largo que MaxLineageLen o con nodo inválido.
+	now := FormatTime(time.Now())
+	cData, _ := MarshalData(ClientData{Name: "Ok", Enabled: true})
+	var longLin []LineageEntry
+	for i := int64(1); i <= MaxLineageLen+1; i++ {
+		longLin = append(longLin, LineageEntry{Version: i, NodeID: "n1"})
+	}
+	if err := ValidateRecordData(Record{
+		Kind: KindClient, ID: "cl_0123456789abcdef0123456789abcdef", Version: 17, NodeID: "n1",
+		UpdatedAt: now, Lineage: longLin, Data: cData,
+	}); err == nil {
+		t.Error("R2: ValidateRecordData debía rechazar linaje > 16")
+	}
+}

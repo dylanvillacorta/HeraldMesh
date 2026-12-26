@@ -66,6 +66,51 @@ type Snapshot struct {
 	digestEntries []model.DigestEntry
 }
 
+func cloneNodeView(nv NodeView) NodeView {
+	out := NodeView{Record: nv.Record.Clone(), Data: nv.Data}
+	if nv.Data.URL != nil {
+		u := *nv.Data.URL
+		out.Data.URL = &u
+	}
+	return out
+}
+
+func cloneClientView(cv ClientView) ClientView {
+	return ClientView{Record: cv.Record.Clone(), Data: cv.Data}
+}
+
+func cloneTokenView(tv TokenView) TokenView {
+	return TokenView{Record: tv.Record.Clone(), Data: tv.Data}
+}
+
+func cloneDestinationView(dv DestinationView) DestinationView {
+	out := DestinationView{Record: dv.Record.Clone(), Data: dv.Data}
+	if dv.Data.Config != nil {
+		cfg := make(json.RawMessage, len(dv.Data.Config))
+		copy(cfg, dv.Data.Config)
+		out.Data.Config = cfg
+	}
+	return out
+}
+
+func cloneRouteView(rv RouteView) RouteView {
+	return RouteView{Record: rv.Record.Clone(), Data: rv.Data}
+}
+
+func cloneAdminView(av AdminView) AdminView {
+	return AdminView{Record: av.Record.Clone(), Data: av.Data}
+}
+
+func preferRecord(a, b model.Record) bool {
+	if a.Version != b.Version {
+		return a.Version > b.Version
+	}
+	if a.NodeID != b.NodeID {
+		return a.NodeID > b.NodeID
+	}
+	return a.ID > b.ID
+}
+
 func buildSnapshot(records map[model.RecordKey]model.Record) *Snapshot {
 	snap := &Snapshot{
 		records:       make(map[model.RecordKey]model.Record, len(records)),
@@ -111,7 +156,9 @@ func buildSnapshot(records map[model.RecordKey]model.Record) *Snapshot {
 			tv := TokenView{Record: cp, Data: d}
 			snap.tokens[cp.ID] = tv
 			if !cp.Deleted && d.Hash != "" {
-				snap.tokensByHash[d.Hash] = tv
+				if prev, exists := snap.tokensByHash[d.Hash]; !exists || preferRecord(tv.Record, prev.Record) {
+					snap.tokensByHash[d.Hash] = tv
+				}
 			}
 		case model.KindDestination:
 			var d model.DestinationData
@@ -127,7 +174,9 @@ func buildSnapshot(records map[model.RecordKey]model.Record) *Snapshot {
 			av := AdminView{Record: cp, Data: d}
 			snap.admins[cp.ID] = av
 			if !cp.Deleted && d.Username != "" {
-				snap.adminsByUser[d.Username] = av
+				if prev, exists := snap.adminsByUser[d.Username]; !exists || preferRecord(av.Record, prev.Record) {
+					snap.adminsByUser[d.Username] = av
+				}
 			}
 		}
 	}
@@ -209,7 +258,7 @@ func (s *Snapshot) TokenByHash(hash string) (TokenView, bool) {
 	if !ok || cv.Record.Deleted || !cv.Data.Enabled {
 		return TokenView{}, false
 	}
-	return tv, true
+	return cloneTokenView(tv), true
 }
 
 // DestinationsFor devuelve los destinos habilitados de un token y categoría (M6, R7).
@@ -220,7 +269,9 @@ func (s *Snapshot) DestinationsFor(tokenID, category string) []DestinationView {
 		return nil
 	}
 	out := make([]DestinationView, len(list))
-	copy(out, list)
+	for i, dv := range list {
+		out[i] = cloneDestinationView(dv)
+	}
 	return out
 }
 
@@ -242,13 +293,13 @@ func (s *Snapshot) EnabledNodesCircular(fromNodeID string) []NodeView {
 	out := make([]NodeView, 0, n)
 	if start == -1 {
 		for _, nv := range s.sortedNodes {
-			out = append(out, NodeView{Record: nv.Record.Clone(), Data: nv.Data})
+			out = append(out, cloneNodeView(nv))
 		}
 		return out
 	}
 	for i := 1; i < n; i++ {
 		nv := s.sortedNodes[(start+i)%n]
-		out = append(out, NodeView{Record: nv.Record.Clone(), Data: nv.Data})
+		out = append(out, cloneNodeView(nv))
 	}
 	return out
 }
@@ -257,7 +308,7 @@ func (s *Snapshot) EnabledNodesCircular(fromNodeID string) []NodeView {
 func (s *Snapshot) EnabledNodes() []NodeView {
 	out := make([]NodeView, len(s.sortedNodes))
 	for i, nv := range s.sortedNodes {
-		out[i] = NodeView{Record: nv.Record.Clone(), Data: nv.Data}
+		out[i] = cloneNodeView(nv)
 	}
 	return out
 }
@@ -268,8 +319,7 @@ func (s *Snapshot) NodeByID(id string) (NodeView, bool) {
 	if !ok || nv.Record.Deleted {
 		return NodeView{}, false
 	}
-	nv.Record = nv.Record.Clone()
-	return nv, true
+	return cloneNodeView(nv), true
 }
 
 // ClientByID devuelve un cliente por ID (si no está borrado).
@@ -278,8 +328,7 @@ func (s *Snapshot) ClientByID(id string) (ClientView, bool) {
 	if !ok || cv.Record.Deleted {
 		return ClientView{}, false
 	}
-	cv.Record = cv.Record.Clone()
-	return cv, true
+	return cloneClientView(cv), true
 }
 
 // TokenByID devuelve un token por ID (si no está borrado).
@@ -288,8 +337,7 @@ func (s *Snapshot) TokenByID(id string) (TokenView, bool) {
 	if !ok || tv.Record.Deleted {
 		return TokenView{}, false
 	}
-	tv.Record = tv.Record.Clone()
-	return tv, true
+	return cloneTokenView(tv), true
 }
 
 // DestinationByID devuelve un destino por ID (si no está borrado).
@@ -298,8 +346,7 @@ func (s *Snapshot) DestinationByID(id string) (DestinationView, bool) {
 	if !ok || dv.Record.Deleted {
 		return DestinationView{}, false
 	}
-	dv.Record = dv.Record.Clone()
-	return dv, true
+	return cloneDestinationView(dv), true
 }
 
 // RouteByID devuelve una ruta por ID (si no está borrada).
@@ -308,8 +355,7 @@ func (s *Snapshot) RouteByID(id string) (RouteView, bool) {
 	if !ok || rv.Record.Deleted {
 		return RouteView{}, false
 	}
-	rv.Record = rv.Record.Clone()
-	return rv, true
+	return cloneRouteView(rv), true
 }
 
 // AdminByUsername devuelve un administrador por nombre de usuario (si no está borrado).
@@ -318,8 +364,7 @@ func (s *Snapshot) AdminByUsername(username string) (AdminView, bool) {
 	if !ok || av.Record.Deleted {
 		return AdminView{}, false
 	}
-	av.Record = av.Record.Clone()
-	return av, true
+	return cloneAdminView(av), true
 }
 
 // Clients devuelve todos los clientes activos ordenados por nombre.
@@ -327,8 +372,7 @@ func (s *Snapshot) Clients() []ClientView {
 	out := make([]ClientView, 0, len(s.clients))
 	for _, cv := range s.clients {
 		if !cv.Record.Deleted {
-			cv.Record = cv.Record.Clone()
-			out = append(out, cv)
+			out = append(out, cloneClientView(cv))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Data.Name < out[j].Data.Name })
@@ -340,8 +384,7 @@ func (s *Snapshot) TokensByClient(clientID string) []TokenView {
 	out := []TokenView{}
 	for _, tv := range s.tokens {
 		if !tv.Record.Deleted && tv.Data.ClientID == clientID {
-			tv.Record = tv.Record.Clone()
-			out = append(out, tv)
+			out = append(out, cloneTokenView(tv))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Record.ID < out[j].Record.ID })
@@ -353,8 +396,7 @@ func (s *Snapshot) Destinations() []DestinationView {
 	out := make([]DestinationView, 0, len(s.destinations))
 	for _, dv := range s.destinations {
 		if !dv.Record.Deleted {
-			dv.Record = dv.Record.Clone()
-			out = append(out, dv)
+			out = append(out, cloneDestinationView(dv))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Data.Name < out[j].Data.Name })
@@ -366,8 +408,7 @@ func (s *Snapshot) Routes() []RouteView {
 	out := make([]RouteView, 0, len(s.routes))
 	for _, rv := range s.routes {
 		if !rv.Record.Deleted {
-			rv.Record = rv.Record.Clone()
-			out = append(out, rv)
+			out = append(out, cloneRouteView(rv))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Record.ID < out[j].Record.ID })
@@ -379,8 +420,7 @@ func (s *Snapshot) Nodes() []NodeView {
 	out := make([]NodeView, 0, len(s.nodes))
 	for _, nv := range s.nodes {
 		if !nv.Record.Deleted {
-			nv.Record = nv.Record.Clone()
-			out = append(out, nv)
+			out = append(out, cloneNodeView(nv))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Record.ID < out[j].Record.ID })

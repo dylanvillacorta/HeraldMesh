@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/dylanvillacorta/heraldmesh/internal/keyring"
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
 )
 
@@ -20,13 +21,47 @@ func (s *Store) SaveRecords(records []model.Record) error {
 	if len(records) == 0 {
 		return nil
 	}
+	s.mu.Lock()
+	hook := s.writeHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			s.trackDiskResult(err)
+			return err
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return fmt.Errorf("iniciar transacción de registros: %w", err)
+		err = fmt.Errorf("iniciar transacción de registros: %w", err)
+		s.trackDiskResult(err)
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	kr := s.keyring()
+	if err := saveRecordsTx(tx, s.keyring(), records); err != nil {
+		s.trackDiskResult(err)
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		err = fmt.Errorf("confirmar transacción de registros: %w", err)
+		s.trackDiskResult(err)
+		return err
+	}
+	// Limpiar de dirtyRecords cualquier versión que ya no gane a lo recién confirmado.
+	s.mu.Lock()
+	for _, rec := range records {
+		key := rec.Key()
+		if queued, ok := s.dirtyRecords[key]; ok && !model.RecordWins(queued, rec) {
+			delete(s.dirtyRecords, key)
+			delete(s.dirtyRecordSeq, key)
+		}
+	}
+	s.mu.Unlock()
+	s.trackDiskResult(nil)
+	return nil
+}
+
+func saveRecordsTx(tx *sql.Tx, kr *keyring.Keyring, records []model.Record) error {
 	for _, rec := range records {
 		lineageJSON, err := json.Marshal(rec.Lineage)
 		if err != nil {
@@ -180,10 +215,6 @@ ON CONFLICT(id) DO UPDATE SET
 			return fmt.Errorf("tipo de registro desconocido: %q", rec.Kind)
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("confirmar transacción de registros: %w", err)
-	}
 	return nil
 }
 
@@ -211,7 +242,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindNode, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindNode, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar nodos: %w", err)
@@ -229,7 +264,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindClient, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindClient, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar clientes: %w", err)
@@ -249,7 +288,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindToken, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindToken, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar tokens: %w", err)
@@ -288,7 +331,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindDestination, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindDestination, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar destinos: %w", err)
@@ -306,7 +353,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindRoute, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindRoute, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar rutas: %w", err)
@@ -324,7 +375,11 @@ func (s *Store) LoadRecords() ([]model.Record, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, buildRecord(model.KindAdmin, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data))
+		rec, err := buildRecord(model.KindAdmin, id, version, nodeID, updatedAt, deleted != 0, lineageJSON, data)
+		if err != nil {
+			return err
+		}
+		out = append(out, rec)
 		return nil
 	}); err != nil {
 		return nil, fmt.Errorf("cargar administradores: %w", err)
@@ -347,9 +402,11 @@ func (s *Store) queryRows(query string, fn func(*sql.Rows) error, args ...any) e
 	return rows.Err()
 }
 
-func buildRecord(kind model.Kind, id string, version int64, nodeID, updatedAt string, deleted bool, lineageJSON string, data json.RawMessage) model.Record {
+func buildRecord(kind model.Kind, id string, version int64, nodeID, updatedAt string, deleted bool, lineageJSON string, data json.RawMessage) (model.Record, error) {
 	var lineage []model.LineageEntry
-	_ = json.Unmarshal([]byte(lineageJSON), &lineage)
+	if err := json.Unmarshal([]byte(lineageJSON), &lineage); err != nil {
+		return model.Record{}, fmt.Errorf("linaje corrupto en %s/%s: %w", kind, id, err)
+	}
 	if lineage == nil {
 		lineage = []model.LineageEntry{}
 	}
@@ -362,7 +419,7 @@ func buildRecord(kind model.Kind, id string, version int64, nodeID, updatedAt st
 		Deleted:   deleted,
 		Lineage:   lineage,
 		Data:      data,
-	}
+	}, nil
 }
 
 // SaveLocal guarda la identidad local del nodo (tabla local).
@@ -373,6 +430,8 @@ func (s *Store) SaveLocal(ls model.LocalState) error {
 	days := ls.HistoryDays
 	if days == 0 {
 		days = model.DefaultHistoryDays
+	} else if err := model.ValidateHistoryDays(days); err != nil {
+		return err
 	}
 	_, err := s.db.Exec(`
 INSERT INTO local (id, node_id, private_key_enc, history_days) VALUES (1, ?, ?, ?)
@@ -383,9 +442,10 @@ ON CONFLICT(id) DO UPDATE SET
 		ls.NodeID, ls.PrivateKeyEnc, days,
 	)
 	if err != nil {
-		return fmt.Errorf("guardar tabla local: %w", err)
+		err = fmt.Errorf("guardar tabla local: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // LoadLocal lee la identidad local del nodo.
@@ -412,11 +472,14 @@ func (s *Store) SaveHistoryDays(days int) error {
 	}
 	res, err := s.db.Exec(`UPDATE local SET history_days = ? WHERE id = 1`, days)
 	if err != nil {
-		return fmt.Errorf("actualizar history_days: %w", err)
+		err = fmt.Errorf("actualizar history_days: %w", err)
+		s.trackDiskResult(err)
+		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
 	}
+	s.trackDiskResult(nil)
 	return nil
 }
 
@@ -438,7 +501,12 @@ func (s *Store) SaveInvite(inv model.Invite) error {
 	); err != nil {
 		return fmt.Errorf("guardar invitación: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		s.trackDiskResult(err)
+		return err
+	}
+	s.trackDiskResult(nil)
+	return nil
 }
 
 // ListInvites lista las invitaciones locales pendientes (no usadas).
@@ -470,9 +538,10 @@ func (s *Store) DeleteInvite(nodeID string) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM invites WHERE node_id = ?`, nodeID)
 	if err != nil {
-		return fmt.Errorf("borrar invitación: %w", err)
+		err = fmt.Errorf("borrar invitación: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // MarkInviteUsed marca una invitación como usada de forma atómica si aún no se
@@ -486,8 +555,11 @@ func (s *Store) MarkInviteUsed(secretHash string, now time.Time) (bool, error) {
 		nowStr, secretHash, nowStr,
 	)
 	if err != nil {
-		return false, fmt.Errorf("marcar invitación usada: %w", err)
+		err = fmt.Errorf("marcar invitación usada: %w", err)
+		s.trackDiskResult(err)
+		return false, err
 	}
+	s.trackDiskResult(nil)
 	n, _ := res.RowsAffected()
 	return n == 1, nil
 }
@@ -503,9 +575,10 @@ ON CONFLICT(id_hash) DO UPDATE SET admin_id=excluded.admin_id, expires_at=exclud
 		sess.IDHash, sess.AdminID, sess.ExpiresAt,
 	)
 	if err != nil {
-		return fmt.Errorf("guardar sesión: %w", err)
+		err = fmt.Errorf("guardar sesión: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // GetSession devuelve una sesión local por su hash.
@@ -529,9 +602,10 @@ func (s *Store) DeleteSession(idHash string) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE id_hash = ?`, idHash)
 	if err != nil {
-		return fmt.Errorf("borrar sesión: %w", err)
+		err = fmt.Errorf("borrar sesión: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // PurgeExpiredSessions elimina las sesiones caducadas antes de now.
@@ -541,9 +615,10 @@ func (s *Store) PurgeExpiredSessions(now time.Time) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, model.FormatTime(now))
 	if err != nil {
-		return fmt.Errorf("purgar sesiones caducadas: %w", err)
+		err = fmt.Errorf("purgar sesiones caducadas: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // SaveConflict guarda un conflicto de configuración detectado en fusión (R8).
@@ -551,11 +626,45 @@ func (s *Store) SaveConflict(c model.Conflict) error {
 	if s.IsReadOnly() {
 		return ErrReadOnly
 	}
+	s.mu.Lock()
+	hook := s.writeHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(); err != nil {
+			s.trackDiskResult(err)
+			return err
+		}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		err = fmt.Errorf("iniciar transacción de conflicto: %w", err)
+		s.trackDiskResult(err)
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := saveConflictTx(tx, c); err != nil {
+		s.trackDiskResult(err)
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		err = fmt.Errorf("confirmar conflicto: %w", err)
+		s.trackDiskResult(err)
+		return err
+	}
+	s.mu.Lock()
+	delete(s.dirtyConflicts, c.ID)
+	delete(s.dirtyConflictSeq, c.ID)
+	s.mu.Unlock()
+	s.trackDiskResult(nil)
+	return nil
+}
+
+func saveConflictTx(tx *sql.Tx, c model.Conflict) error {
 	discardedJSON, err := json.Marshal(c.Discarded)
 	if err != nil {
 		return fmt.Errorf("serializar campos descartados: %w", err)
 	}
-	_, err = s.db.Exec(`
+	_, err = tx.Exec(`
 INSERT INTO conflicts (id, kind, record_id, name, winner_node, winner_version, loser_node, loser_version, discarded_json, detected_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
@@ -574,14 +683,16 @@ ON CONFLICT(id) DO UPDATE SET
 // ListConflicts devuelve los conflictos pendientes ordenados del más reciente al más antiguo.
 func (s *Store) ListConflicts() ([]model.Conflict, error) {
 	out := []model.Conflict{}
-	err := s.queryRows(`SELECT id, kind, record_id, name, winner_node, winner_version, loser_node, loser_version, discarded_json, detected_at FROM conflicts ORDER BY detected_at DESC`, func(r *sql.Rows) error {
+	err := s.queryRows(`SELECT id, kind, record_id, name, winner_node, winner_version, loser_node, loser_version, discarded_json, detected_at FROM conflicts ORDER BY detected_at DESC, id DESC`, func(r *sql.Rows) error {
 		var c model.Conflict
 		var kindStr, discJSON string
 		if err := r.Scan(&c.ID, &kindStr, &c.RecordID, &c.Name, &c.WinnerNode, &c.WinnerVersion, &c.LoserNode, &c.LoserVersion, &discJSON, &c.DetectedAt); err != nil {
 			return err
 		}
 		c.Kind = model.Kind(kindStr)
-		_ = json.Unmarshal([]byte(discJSON), &c.Discarded)
+		if err := json.Unmarshal([]byte(discJSON), &c.Discarded); err != nil {
+			return fmt.Errorf("discarded_json corrupto en conflicto %s: %w", c.ID, err)
+		}
 		if c.Discarded == nil {
 			c.Discarded = map[string]any{}
 		}
@@ -601,9 +712,10 @@ func (s *Store) DeleteConflict(id string) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM conflicts WHERE id = ?`, id)
 	if err != nil {
-		return fmt.Errorf("borrar conflicto: %w", err)
+		err = fmt.Errorf("borrar conflicto: %w", err)
 	}
-	return nil
+	s.trackDiskResult(err)
+	return err
 }
 
 // NeedsReencrypt indica si algún secreto, payload o clave privada local no está
@@ -658,6 +770,11 @@ func (s *Store) ReencryptAll() (int, error) {
 	var privEnc string
 	err = tx.QueryRow(`SELECT private_key_enc FROM local WHERE id = 1`).Scan(&privEnc)
 	if err == nil && kr.NeedsReencrypt(privEnc) {
+		if s.reencryptHook != nil {
+			if err := s.reencryptHook("local"); err != nil {
+				return 0, err
+			}
+		}
 		plain, err := kr.Decrypt("local", privEnc)
 		if err != nil {
 			return 0, fmt.Errorf("descifrar clave privada local para recifrar: %w", err)
@@ -698,6 +815,11 @@ func (s *Store) ReencryptAll() (int, error) {
 	rows.Close()
 
 	for _, p := range dests {
+		if s.reencryptHook != nil {
+			if err := s.reencryptHook("destination"); err != nil {
+				return 0, err
+			}
+		}
 		plain, err := kr.Decrypt(p.id, p.enc)
 		if err != nil {
 			return 0, fmt.Errorf("descifrar destino %s para recifrar: %w", p.id, err)
@@ -735,6 +857,11 @@ func (s *Store) ReencryptAll() (int, error) {
 	rows.Close()
 
 	for _, p := range msgs {
+		if s.reencryptHook != nil {
+			if err := s.reencryptHook("message"); err != nil {
+				return 0, err
+			}
+		}
 		plain, err := kr.Decrypt(p.id, p.enc)
 		if err != nil {
 			return 0, fmt.Errorf("descifrar mensaje %s para recifrar: %w", p.id, err)
@@ -749,8 +876,16 @@ func (s *Store) ReencryptAll() (int, error) {
 		updated++
 	}
 
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("confirmar transacción de recifrado: %w", err)
+	if s.reencryptHook != nil {
+		if err := s.reencryptHook("commit"); err != nil {
+			return 0, err
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		err = fmt.Errorf("confirmar transacción de recifrado: %w", err)
+		s.trackDiskResult(err)
+		return 0, err
+	}
+	s.trackDiskResult(nil)
 	return updated, nil
 }

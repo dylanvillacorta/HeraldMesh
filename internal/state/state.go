@@ -1,7 +1,7 @@
 package state
 
 import (
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +21,13 @@ var ErrNotFound = errors.New("registro no encontrado")
 type Persistence interface {
 	SaveRecords(records []model.Record) error
 	SaveConflict(c model.Conflict) error
+}
+
+// RetryPersistence permite encolar registros remotos y conflictos para reintento
+// en segundo plano cuando falla la escritura síncrona (R10). La implementa *store.Store.
+type RetryPersistence interface {
+	EnqueueRecords(records []model.Record)
+	EnqueueConflict(c model.Conflict)
 }
 
 // LocalChange describe una creación, edición o borrado local de un registro.
@@ -125,27 +132,32 @@ func (s *State) notify(changed []model.Record) {
 // En clientes, tokens, destinos, rutas y administradores un registro borrado
 // gana a uno no borrado aunque tenga versión mayor (R5). En nodos manda solo R4.
 func Wins(incoming, existing model.Record) bool {
-	return winsMeta(incoming.Kind, incoming.Version, incoming.NodeID, incoming.Deleted,
-		existing.Version, existing.NodeID, existing.Deleted)
+	return model.RecordWins(incoming, existing)
 }
 
 func winsMeta(kind model.Kind, inVer int64, inNode string, inDel bool, exVer int64, exNode string, exDel bool) bool {
-	if kind != model.KindNode {
-		if inDel && !exDel {
+	return model.RecordWinsMeta(kind, inVer, inNode, inDel, exVer, exNode, exDel)
+}
+
+// isKnownAncestor indica si loser es ancestro conocido de winner según R8.
+// Con linaje recortado a MaxLineageLen (R2), si la versión de loser es anterior
+// a la más vieja conservada, se trata como atraso y no como conflicto.
+func isKnownAncestor(winner, loser model.Record) bool {
+	if winner.HasLineage(loser.Version, loser.NodeID) {
+		return true
+	}
+	if len(winner.Lineage) >= model.MaxLineageLen {
+		oldest := winner.Lineage[0].Version
+		for _, e := range winner.Lineage[1:] {
+			if e.Version < oldest {
+				oldest = e.Version
+			}
+		}
+		if loser.Version < oldest {
 			return true
 		}
-		if !inDel && exDel {
-			return false
-		}
 	}
-	if inVer != exVer {
-		return inVer > exVer
-	}
-	if inNode != exNode {
-		return inNode > exNode
-	}
-	// Empate exacto de (version, node_id): mantener orden total determinista.
-	return inDel && !exDel
+	return false
 }
 
 // PutLocal crea, edita o borra un registro localmente (R3, R6, R9).
@@ -164,18 +176,46 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 	if len(changes) == 0 {
 		return nil, nil
 	}
-
 	s.mu.Lock()
+	toSave, err := s.putBatchLocalLocked(changes)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	s.notify(toSave)
+	return toSave, nil
+}
+
+// EditLocal aplica fn sobre la copia vigente del registro dentro del candado
+// y persiste el resultado con R3 y R9. Evita que una lectura previa pise un
+// cambio remoto concurrente sin conflicto.
+func (s *State) EditLocal(kind model.Kind, id string, fn func(current model.Record) (data any, deleted bool, err error)) (model.Record, error) {
+	s.mu.Lock()
+	cur, exists := s.records[model.RecordKey{Kind: kind, ID: id}]
+	if !exists || (cur.Deleted && kind != model.KindNode) {
+		s.mu.Unlock()
+		return model.Record{}, ErrNotFound
+	}
+	data, deleted, err := fn(cur.Clone())
+	if err != nil {
+		s.mu.Unlock()
+		return model.Record{}, err
+	}
+	toSave, err := s.putBatchLocalLocked([]LocalChange{{Kind: kind, ID: id, Data: data, Deleted: deleted}})
+	s.mu.Unlock()
+	if err != nil {
+		return model.Record{}, err
+	}
+	s.notify(toSave)
+	return toSave[0], nil
+}
+
+func (s *State) putBatchLocalLocked(changes []LocalChange) ([]model.Record, error) {
 	nowStr := model.FormatTime(s.now())
 	toSave := make([]model.Record, 0, len(changes))
 	pending := make(map[model.RecordKey]model.Record, len(changes))
 
 	for _, ch := range changes {
-		raw, err := model.MarshalData(ch.Data)
-		if err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
 		key := model.RecordKey{Kind: ch.Kind, ID: ch.ID}
 		var prev model.Record
 		var hasPrev bool
@@ -183,6 +223,14 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 			prev, hasPrev = p, true
 		} else if p, ok := s.records[key]; ok {
 			prev, hasPrev = p, true
+		}
+		// R5: salvo nodos, no se puede revivir un registro ya borrado.
+		if hasPrev && prev.Deleted && ch.Kind != model.KindNode && !ch.Deleted {
+			return nil, ErrNotFound
+		}
+		raw, err := model.MarshalData(ch.Data)
+		if err != nil {
+			return nil, err
 		}
 		var ver int64 = 1
 		var lineage []model.LineageEntry
@@ -204,12 +252,10 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 		if ch.Deleted {
 			rec, err = model.SanitizeTombstone(rec)
 			if err != nil {
-				s.mu.Unlock()
 				return nil, err
 			}
 		}
 		if err := model.ValidateRecordData(rec); err != nil {
-			s.mu.Unlock()
 			return nil, err
 		}
 		toSave = append(toSave, rec)
@@ -219,7 +265,6 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 	// R9: primero SQLite; si falla, no se cambia nada en memoria.
 	if s.store != nil {
 		if err := s.store.SaveRecords(toSave); err != nil {
-			s.mu.Unlock()
 			return nil, fmt.Errorf("guardar cambio local: %w", err)
 		}
 	}
@@ -228,9 +273,6 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 		s.records[rec.Key()] = rec.Clone()
 	}
 	s.snap.Store(buildSnapshot(s.records))
-	s.mu.Unlock()
-
-	s.notify(toSave)
 	return toSave, nil
 }
 
@@ -238,67 +280,97 @@ func (s *State) PutBatchLocal(changes []LocalChange) ([]model.Record, error) {
 // sola transacción (R7, R9).
 func (s *State) DeleteClientCascade(clientID string) ([]model.Record, error) {
 	s.mu.Lock()
-	snap := s.snap.Load()
-	cv, ok := snap.clients[clientID]
-	if !ok || cv.Record.Deleted {
+	cur, ok := s.records[model.RecordKey{Kind: model.KindClient, ID: clientID}]
+	if !ok || cur.Deleted {
 		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	changes := []LocalChange{{Kind: model.KindClient, ID: clientID, Data: cv.Data, Deleted: true}}
+	var cData model.ClientData
+	_ = json.Unmarshal(cur.Data, &cData)
+	changes := []LocalChange{{Kind: model.KindClient, ID: clientID, Data: cData, Deleted: true}}
 	tokenSet := map[string]struct{}{}
-	for _, tv := range snap.tokens {
-		if !tv.Record.Deleted && tv.Data.ClientID == clientID {
-			tokenSet[tv.Record.ID] = struct{}{}
-			changes = append(changes, LocalChange{Kind: model.KindToken, ID: tv.Record.ID, Data: tv.Data, Deleted: true})
-		}
-	}
-	for _, rv := range snap.routes {
-		if !rv.Record.Deleted {
-			if _, match := tokenSet[rv.Data.TokenID]; match {
-				changes = append(changes, LocalChange{Kind: model.KindRoute, ID: rv.Record.ID, Data: rv.Data, Deleted: true})
+	for k, r := range s.records {
+		if k.Kind == model.KindToken && !r.Deleted {
+			var td model.TokenData
+			if json.Unmarshal(r.Data, &td) == nil && td.ClientID == clientID {
+				tokenSet[r.ID] = struct{}{}
+				changes = append(changes, LocalChange{Kind: model.KindToken, ID: r.ID, Data: td, Deleted: true})
 			}
 		}
 	}
+	for k, r := range s.records {
+		if k.Kind == model.KindRoute && !r.Deleted {
+			var rd model.RouteData
+			if json.Unmarshal(r.Data, &rd) == nil {
+				if _, match := tokenSet[rd.TokenID]; match {
+					changes = append(changes, LocalChange{Kind: model.KindRoute, ID: r.ID, Data: rd, Deleted: true})
+				}
+			}
+		}
+	}
+	toSave, err := s.putBatchLocalLocked(changes)
 	s.mu.Unlock()
-	return s.PutBatchLocal(changes)
+	if err != nil {
+		return nil, err
+	}
+	s.notify(toSave)
+	return toSave, nil
 }
 
 // DeleteTokenCascade borra/revoca un token y sus rutas en una sola transacción (R7, R9).
 func (s *State) DeleteTokenCascade(tokenID string) ([]model.Record, error) {
 	s.mu.Lock()
-	snap := s.snap.Load()
-	tv, ok := snap.tokens[tokenID]
-	if !ok || tv.Record.Deleted {
+	cur, ok := s.records[model.RecordKey{Kind: model.KindToken, ID: tokenID}]
+	if !ok || cur.Deleted {
 		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	changes := []LocalChange{{Kind: model.KindToken, ID: tokenID, Data: tv.Data, Deleted: true}}
-	for _, rv := range snap.routes {
-		if !rv.Record.Deleted && rv.Data.TokenID == tokenID {
-			changes = append(changes, LocalChange{Kind: model.KindRoute, ID: rv.Record.ID, Data: rv.Data, Deleted: true})
+	var td model.TokenData
+	_ = json.Unmarshal(cur.Data, &td)
+	changes := []LocalChange{{Kind: model.KindToken, ID: tokenID, Data: td, Deleted: true}}
+	for k, r := range s.records {
+		if k.Kind == model.KindRoute && !r.Deleted {
+			var rd model.RouteData
+			if json.Unmarshal(r.Data, &rd) == nil && rd.TokenID == tokenID {
+				changes = append(changes, LocalChange{Kind: model.KindRoute, ID: r.ID, Data: rd, Deleted: true})
+			}
 		}
 	}
+	toSave, err := s.putBatchLocalLocked(changes)
 	s.mu.Unlock()
-	return s.PutBatchLocal(changes)
+	if err != nil {
+		return nil, err
+	}
+	s.notify(toSave)
+	return toSave, nil
 }
 
 // DeleteDestinationCascade borra un destino y sus rutas en una sola transacción (R7, R9).
 func (s *State) DeleteDestinationCascade(destID string) ([]model.Record, error) {
 	s.mu.Lock()
-	snap := s.snap.Load()
-	dv, ok := snap.destinations[destID]
-	if !ok || dv.Record.Deleted {
+	cur, ok := s.records[model.RecordKey{Kind: model.KindDestination, ID: destID}]
+	if !ok || cur.Deleted {
 		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
-	changes := []LocalChange{{Kind: model.KindDestination, ID: destID, Data: dv.Data, Deleted: true}}
-	for _, rv := range snap.routes {
-		if !rv.Record.Deleted && rv.Data.DestinationID == destID {
-			changes = append(changes, LocalChange{Kind: model.KindRoute, ID: rv.Record.ID, Data: rv.Data, Deleted: true})
+	var dd model.DestinationData
+	_ = json.Unmarshal(cur.Data, &dd)
+	changes := []LocalChange{{Kind: model.KindDestination, ID: destID, Data: dd, Deleted: true}}
+	for k, r := range s.records {
+		if k.Kind == model.KindRoute && !r.Deleted {
+			var rd model.RouteData
+			if json.Unmarshal(r.Data, &rd) == nil && rd.DestinationID == destID {
+				changes = append(changes, LocalChange{Kind: model.KindRoute, ID: r.ID, Data: rd, Deleted: true})
+			}
 		}
 	}
+	toSave, err := s.putBatchLocalLocked(changes)
 	s.mu.Unlock()
-	return s.PutBatchLocal(changes)
+	if err != nil {
+		return nil, err
+	}
+	s.notify(toSave)
+	return toSave, nil
 }
 
 // ApplyRemote fusiona registros recibidos de otro nodo (R4, R5, R6, R8, R10).
@@ -311,25 +383,28 @@ func (s *State) ApplyRemote(incoming []model.Record) (accepted []model.Record, l
 
 	s.mu.Lock()
 	nowStr := model.FormatTime(s.now())
+	acceptedKeys := make(map[model.RecordKey]struct{})
+	localWinnerKeys := make(map[model.RecordKey]struct{})
 
 	for _, rawIn := range incoming {
-		if !rawIn.Kind.IsValid() || rawIn.ID == "" || rawIn.Version < 1 {
-			continue
-		}
 		in := rawIn.Clone()
-		if in.Deleted {
+		if in.Deleted && in.Kind.IsValid() && len(in.Data) > 0 && json.Valid(in.Data) {
 			san, err := model.SanitizeTombstone(in)
 			if err != nil {
 				continue
 			}
 			in = san
 		}
+		if err := model.ValidateRecordData(in); err != nil {
+			// Descartar solo el registro remoto inválido sin afectar los demás.
+			continue
+		}
 
 		key := in.Key()
 		ex, exists := s.records[key]
 		if !exists {
 			s.records[key] = in
-			accepted = append(accepted, in.Clone())
+			acceptedKeys[key] = struct{}{}
 			continue
 		}
 		if ex.Version == in.Version && ex.NodeID == in.NodeID && ex.Deleted == in.Deleted {
@@ -337,36 +412,55 @@ func (s *State) ApplyRemote(incoming []model.Record) (accepted []model.Record, l
 			continue
 		}
 
+		sameVerNode := ex.Version == in.Version && ex.NodeID == in.NodeID
 		if Wins(in, ex) {
-			if !in.HasLineage(ex.Version, ex.NodeID) {
-				c := buildConflict(in, ex, nowStr)
-				conflicts = append(conflicts, c)
+			if sameVerNode || !isKnownAncestor(in, ex) {
+				conflicts = append(conflicts, buildConflict(in, ex, nowStr))
 			}
 			s.records[key] = in
-			accepted = append(accepted, in.Clone())
+			acceptedKeys[key] = struct{}{}
+			delete(localWinnerKeys, key)
 		} else {
-			if !ex.HasLineage(in.Version, in.NodeID) {
-				c := buildConflict(ex, in, nowStr)
-				conflicts = append(conflicts, c)
+			if sameVerNode || !isKnownAncestor(ex, in) {
+				conflicts = append(conflicts, buildConflict(ex, in, nowStr))
 			}
-			localWinners = append(localWinners, ex.Clone())
+			if _, wasAccepted := acceptedKeys[key]; !wasAccepted {
+				localWinnerKeys[key] = struct{}{}
+			}
 		}
+	}
+
+	for key := range acceptedKeys {
+		accepted = append(accepted, s.records[key].Clone())
+	}
+	for key := range localWinnerKeys {
+		localWinners = append(localWinners, s.records[key].Clone())
 	}
 
 	if len(accepted) > 0 {
 		s.snap.Store(buildSnapshot(s.records))
 	}
 
-	// R10: persistir en SQLite después de actualizar memoria; un fallo no revierte memoria.
+	// R10: persistir en SQLite después de actualizar memoria; un fallo no revierte
+	// memoria y se encola para reintento cada 5 segundos.
 	if s.store != nil {
+		retry, hasRetry := s.store.(RetryPersistence)
 		if len(accepted) > 0 {
 			if err := s.store.SaveRecords(accepted); err != nil {
 				persistErr = fmt.Errorf("persistir registros remotos: %w", err)
+				if hasRetry {
+					retry.EnqueueRecords(accepted)
+				}
 			}
 		}
 		for _, c := range conflicts {
-			if err := s.store.SaveConflict(c); err != nil && persistErr == nil {
-				persistErr = fmt.Errorf("persistir conflicto: %w", err)
+			if err := s.store.SaveConflict(c); err != nil {
+				if persistErr == nil {
+					persistErr = fmt.Errorf("persistir conflicto: %w", err)
+				}
+				if hasRetry {
+					retry.EnqueueConflict(c)
+				}
 			}
 		}
 	}
@@ -386,6 +480,9 @@ func (s *State) RespondDigest(remote []model.DigestEntry) (send []model.Record, 
 
 	for _, re := range remote {
 		key := model.RecordKey{Kind: re.Kind, ID: re.ID}
+		if _, dup := seen[key]; dup {
+			continue
+		}
 		seen[key] = struct{}{}
 		loc, ok := snap.records[key]
 		if !ok {
@@ -411,10 +508,11 @@ func (s *State) RespondDigest(remote []model.DigestEntry) (send []model.Record, 
 }
 
 func buildConflict(winner, loser model.Record, detectedAt string) model.Conflict {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
+	// ID determinista para que los reenvíos de un mismo par ganador/perdedor no dupliquen conflictos (R8).
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%s|%s|%d|%s|%d", winner.Kind, winner.ID, winner.NodeID, winner.Version, loser.NodeID, loser.Version)
 	return model.Conflict{
-		ID:            "cf_" + hex.EncodeToString(b[:]),
+		ID:            "cf_" + hex.EncodeToString(h.Sum(nil))[:16],
 		Kind:          winner.Kind,
 		RecordID:      winner.ID,
 		Name:          recordDisplayName(winner, loser),

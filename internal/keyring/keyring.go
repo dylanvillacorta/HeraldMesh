@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -122,8 +123,18 @@ func DeriveJoinKey(inviteSecret []byte) ([]byte, error) {
 // DeriveRotateKey deriva la clave del envoltorio de key_rotate a partir del
 // secreto compartido X25519 (contratos.md 3.1).
 func DeriveRotateKey(sharedSecret []byte, fromNode, toNode string, epoch uint64) ([]byte, error) {
+	if len(sharedSecret) != KeySize {
+		return nil, fmt.Errorf("secreto compartido inválido: se esperaban %d bytes", KeySize)
+	}
 	info := fmt.Sprintf("heraldmesh/v1/rotate/%s/%s/%d", fromNode, toNode, epoch)
 	return deriveHKDF(sharedSecret, info)
+}
+
+func decodeStrictBase64(s string) ([]byte, error) {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return nil, errors.New("base64 contiene espacios o saltos de línea")
+	}
+	return base64.StdEncoding.Strict().DecodeString(s)
 }
 
 // New crea un Keyring en memoria con la clave actual y una clave anterior opcional.
@@ -375,6 +386,16 @@ func (kr *Keyring) SaveFile(path string) error {
 		return fmt.Errorf("renombrar cluster.key: %w", err)
 	}
 	cleanup = false
+	// En sistemas POSIX sincronizar el directorio padre garantiza que el rename sobreviva a un corte (C1).
+	if runtime.GOOS != "windows" {
+		if df, err := os.Open(dir); err == nil {
+			syncErr := df.Sync()
+			_ = df.Close()
+			if syncErr != nil {
+				return fmt.Errorf("fsync del directorio de cluster.key: %w", syncErr)
+			}
+		}
+	}
 	return nil
 }
 
@@ -391,13 +412,16 @@ func LoadFile(path string) (*Keyring, error) {
 	if kf.Format != FileFormat {
 		return nil, fmt.Errorf("%w: formato no soportado %d", ErrInvalidKeyFile, kf.Format)
 	}
-	cur, err := base64.StdEncoding.DecodeString(kf.Key)
+	cur, err := decodeStrictBase64(kf.Key)
 	if err != nil || len(cur) != KeySize {
 		return nil, fmt.Errorf("%w: clave actual inválida", ErrInvalidKeyFile)
 	}
 	var prev []byte
-	if kf.Previous != nil && *kf.Previous != "" {
-		prev, err = base64.StdEncoding.DecodeString(*kf.Previous)
+	if kf.Previous != nil {
+		if *kf.Previous == "" {
+			return nil, fmt.Errorf("%w: clave anterior vacía (use null si no existe)", ErrInvalidKeyFile)
+		}
+		prev, err = decodeStrictBase64(*kf.Previous)
 		if err != nil || len(prev) != KeySize {
 			return nil, fmt.Errorf("%w: clave anterior inválida", ErrInvalidKeyFile)
 		}
@@ -443,7 +467,7 @@ func (kr *Keyring) Decrypt(recordID, encoded string) ([]byte, error) {
 	}
 	kr.mu.RUnlock()
 
-	raw, err := base64.StdEncoding.DecodeString(payloadB64)
+	raw, err := decodeStrictBase64(payloadB64)
 	if err != nil {
 		return nil, ErrInvalidCiphertext
 	}
@@ -557,11 +581,11 @@ func WrapClusterKey(senderPriv, receiverPub []byte, fromNode, toNode string, epo
 
 // UnwrapClusterKey desenvuelve una clave recibida en key_rotate (N10, contratos.md 3.3).
 func UnwrapClusterKey(receiverPriv, senderPub []byte, fromNode, toNode string, epoch uint64, nonceB64, dataB64 string) ([]byte, error) {
-	nonce, err := base64.StdEncoding.DecodeString(nonceB64)
+	nonce, err := decodeStrictBase64(nonceB64)
 	if err != nil {
 		return nil, ErrInvalidCiphertext
 	}
-	ct, err := base64.StdEncoding.DecodeString(dataB64)
+	ct, err := decodeStrictBase64(dataB64)
 	if err != nil {
 		return nil, ErrInvalidCiphertext
 	}
