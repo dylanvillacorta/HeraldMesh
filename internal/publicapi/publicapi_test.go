@@ -65,13 +65,31 @@ func (c *clock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+// logBuffer es un registro que escriben las goroutines del servidor y lee la prueba.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type fixture struct {
 	t           *testing.T
 	clock       *clock
 	engine      *fakeEngine
 	state       *state.State
 	handler     http.Handler
-	logs        *bytes.Buffer
+	logs        *logBuffer
 	token       string
 	tokenID     string
 	clientID    string
@@ -86,7 +104,7 @@ func newFixture(t *testing.T, adjust ...func(*Options)) *fixture {
 		t:           t,
 		clock:       &clock{t: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)},
 		engine:      &fakeEngine{},
-		logs:        &bytes.Buffer{},
+		logs:        &logBuffer{},
 		operational: true,
 		configured:  true,
 	}
@@ -618,9 +636,10 @@ func TestPanicRecovery(t *testing.T) {
 		var m map[string]int
 		m["x"] = 1
 	})
-	srv := httptest.NewServer(f.handler)
-	defer srv.Close()
+	srv := httptest.NewUnstartedServer(f.handler)
 	srv.Config.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
+	srv.Start()
+	defer srv.Close()
 	if resp, err := http.Post(srv.URL+"/sync", "application/json", strings.NewReader("{}")); err == nil {
 		resp.Body.Close()
 		t.Errorf("/sync respondió %d tras un fallo; debía cortar la conexión", resp.StatusCode)
