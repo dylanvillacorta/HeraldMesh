@@ -27,6 +27,11 @@ type scenarioResult struct {
 }
 
 func main() {
+	os.Exit(run())
+}
+
+// run devuelve el código de salida en vez de llamar a os.Exit, para que los defer limpien siempre.
+func run() int {
 	image := flag.String("image", "heraldmesh:dev", "imagen Docker del servicio a probar")
 	runRe := flag.String("run", "", "expresión regular para filtrar escenarios (ej. A1|X3)")
 	parallel := flag.Int("parallel", 4, "número máximo de escenarios en paralelo")
@@ -41,7 +46,7 @@ func main() {
 		filter, err = regexp.Compile(*runRe)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "expresión regular inválida en -run: %v\n", err)
-			os.Exit(2)
+			return 2
 		}
 	}
 
@@ -53,22 +58,22 @@ func main() {
 	}
 	if len(selected) == 0 {
 		fmt.Fprintln(os.Stderr, "ningún escenario coincide con -run")
-		os.Exit(2)
+		return 2
 	}
 
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "obtener directorio actual: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	if _, err := os.Stat(filepath.Join(repoRoot, "test", "fakes", "Dockerfile")); err != nil {
 		fmt.Fprintf(os.Stderr, "ejecuta este programa desde la raíz del repositorio (no existe %s)\n", filepath.Join(repoRoot, "test", "fakes", "Dockerfile"))
-		os.Exit(1)
+		return 1
 	}
 	workerPath, cleanupWorker, err := resolveWorkerPath(repoRoot, *workerFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "resolver Worker: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer cleanupWorker()
 
@@ -82,7 +87,7 @@ func main() {
 	}
 	if err := os.MkdirAll(outLogs, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "crear carpeta de logs: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	env := newDockerEnv(runID, *image, "heraldmesh-fakes:test-"+runID, outLogs, *keep)
@@ -104,12 +109,10 @@ func main() {
 
 	if err := env.buildFakesImage(ctx, repoRoot); err != nil {
 		if _, wasInt := interrupted.Load("yes"); wasInt {
-			env.cleanup()
-			cleanupWorker()
-			os.Exit(130)
+			return 130
 		}
 		fmt.Fprintf(os.Stderr, "construir imagen de canales falsos: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	workers := *parallel
@@ -164,9 +167,7 @@ func main() {
 	wg.Wait()
 
 	if _, wasInt := interrupted.Load("yes"); wasInt {
-		env.cleanup()
-		cleanupWorker()
-		os.Exit(130)
+		return 130
 	}
 
 	// X7 corre al final para revisar los logs de todos los nodos de todos los escenarios.
@@ -217,6 +218,7 @@ func main() {
 
 	if failed > 0 {
 		fmt.Fprintf(os.Stderr, "\n%d escenario(s) fallaron. Logs en: %s\n", failed, outLogs)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
