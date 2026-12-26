@@ -41,10 +41,6 @@ const (
 	DefaultRotateMaxDuration = 2 * time.Minute
 	// DefaultPreviousKeyTTL es el tiempo mínimo de conservación de la clave anterior (N14).
 	DefaultPreviousKeyTTL = 3 * time.Minute
-	// MaxUnthrottledBodyBytes es el umbral de tamaño de cuerpo antes de esperar turno (C10: 1 MB).
-	MaxUnthrottledBodyBytes = 1 << 20
-	// MaxConcurrentLargeBodies es el máximo de cuerpos grandes o sin longitud simultáneos (C10).
-	MaxConcurrentLargeBodies = 4
 	// DefaultNotifyTimeout es el plazo del aviso de retiro al nodo quitado (N9).
 	DefaultNotifyTimeout = 3 * time.Second
 	// InviteTTL es el tiempo de validez de una invitación (especificacion.md 10).
@@ -454,6 +450,11 @@ func (r *replayCache) checkAndRemember(id string, now time.Time) bool {
 		clear(r.order[remaining:])
 		r.order = r.order[:remaining]
 		r.head = 0
+	}
+
+	if len(r.entries) == 0 && cap(r.order) > 1024 {
+		// S9: un mapa no devuelve la memoria de un pico aunque se vacíe.
+		r.entries, r.order, r.head = make(map[string]time.Time), nil, 0
 	}
 
 	if exp, exists := r.entries[id]; exists && now.Before(exp) {

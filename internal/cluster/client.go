@@ -89,6 +89,7 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
+	proofsAtSend := c.peerProofCount()
 	httpResp, err := c.httpClient.Do(httpReq)
 	now := c.now().UTC()
 	if err != nil {
@@ -103,7 +104,7 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 	if httpResp.StatusCode == http.StatusNotFound {
 		// N17: mientras el nodo tenga una rotación pendiente, no marcarlo como sin autorizar.
 		if !c.isPeerRotationPending(nodeID) {
-			c.handlePeer404(reqCtx, nodeID, nodeURL)
+			c.handlePeer404(reqCtx, nodeID, nodeURL, proofsAtSend)
 		}
 		return Response{}, fmt.Errorf("%w (%s)", ErrUnauthorized, nodeID)
 	}
@@ -125,12 +126,12 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 
 	var respEnv Envelope
 	if err := json.Unmarshal(respBytes, &respEnv); err != nil || !validateEnvelopeShape(respEnv) {
-		c.markPeerUnauthorized(nodeID, "respuesta /sync inválida")
+		c.markPeerUnauthorized(nodeID, "respuesta /sync inválida", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): sobre de respuesta inválido", ErrUnauthorized, nodeID)
 	}
 	// C4: la respuesta debe invertir from/to y conservar el mismo id.
 	if respEnv.From != nodeID || respEnv.To != c.nodeID || respEnv.ID != reqID {
-		c.markPeerUnauthorized(nodeID, "respuesta /sync no coincide con la petición")
+		c.markPeerUnauthorized(nodeID, "respuesta /sync no coincide con la petición", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): emisor, receptor o ID no coinciden", ErrUnauthorized, nodeID)
 	}
 
@@ -143,13 +144,13 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 		respKey, isPrevResp, err = c.kr.SyncKeyForNode(respEnv.KeyID, nodeID)
 	}
 	if err != nil || (isPrevResp && !usePrevious && !hasOverride) {
-		c.markPeerUnauthorized(nodeID, "clave de respuesta desconocida")
+		c.markPeerUnauthorized(nodeID, "clave de respuesta desconocida", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): key_id de respuesta desconocido", ErrUnauthorized, nodeID)
 	}
 
 	respPlain, err := OpenEnvelope(respKey, syncDirResponse, respEnv)
 	if err != nil {
-		c.markPeerUnauthorized(nodeID, "no se pudo autenticar la respuesta")
+		c.markPeerUnauthorized(nodeID, "no se pudo autenticar la respuesta", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): fallo de autenticación en respuesta", ErrUnauthorized, nodeID)
 	}
 
@@ -162,13 +163,13 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 		tsDiff = -tsDiff
 	}
 	if tsDiff > MaxClockSkew {
-		c.markPeerUnauthorized(nodeID, "desvío de reloj mayor a 60 segundos")
+		c.markPeerUnauthorized(nodeID, "desvío de reloj mayor a 60 segundos", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): reloj desviado en respuesta", ErrUnauthorized, nodeID)
 	}
 
 	var parsed Response
 	if err := json.Unmarshal(respPlain, &parsed); err != nil {
-		c.markPeerUnauthorized(nodeID, "JSON de respuesta inválido")
+		c.markPeerUnauthorized(nodeID, "JSON de respuesta inválido", proofsAtSend)
 		return Response{}, fmt.Errorf("%w (%s): contenido de respuesta inválido", ErrUnauthorized, nodeID)
 	}
 
@@ -179,7 +180,7 @@ func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string,
 	return parsed, nil
 }
 
-func (c *Cluster) handlePeer404(ctx context.Context, nodeID, nodeURL string) {
+func (c *Cluster) handlePeer404(ctx context.Context, nodeID, nodeURL string, proofsAtSend uint64) {
 	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	healthURL := strings.TrimRight(nodeURL, "/") + "/health"
@@ -191,7 +192,7 @@ func (c *Cluster) handlePeer404(ctx context.Context, nodeID, nodeURL string) {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				// N17: /health responde pero /sync devuelve 404 -> avisar.
-				c.markPeerUnauthorized(nodeID, "el nodo responde a /health pero rechaza /sync (404)")
+				c.markPeerUnauthorized(nodeID, "el nodo responde a /health pero rechaza /sync (404)", proofsAtSend)
 				return
 			}
 		}
@@ -217,12 +218,23 @@ func (c *Cluster) markPeerUnreachable(nodeID, errMsg string) {
 	c.mu.Unlock()
 }
 
-func (c *Cluster) markPeerUnauthorized(nodeID, errMsg string) {
+// markPeerUnauthorized anota un rechazo, salvo que el nodo se haya autenticado con la clave vigente
+// después de enviarle la petición: ese rechazo es anterior aunque llegue más tarde.
+func (c *Cluster) markPeerUnauthorized(nodeID, errMsg string, proofsAtSend uint64) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	ps := c.peerLocked(nodeID)
+	if ps.provenAt > proofsAtSend {
+		return
+	}
 	ps.status = "unauthorized"
 	ps.lastError = errMsg
-	c.mu.Unlock()
+}
+
+func (c *Cluster) peerProofCount() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.peerProofs
 }
 
 func (c *Cluster) peerURL(nodeID string) (string, error) {

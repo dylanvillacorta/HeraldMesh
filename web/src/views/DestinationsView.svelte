@@ -427,6 +427,7 @@
         <input
           id="tg-chat-id"
           type="text"
+          autocomplete="off"
           class="mono"
           placeholder="-1001234567890 o @canal"
           bind:value={tgChatId}

@@ -47,6 +47,7 @@ type peerState struct {
 	clockSkewMs    int64
 	configInSync   bool
 	rejoinRequired bool
+	provenAt       uint64 // valor de peerProofs en su última autenticación con la clave vigente
 }
 
 type inviteSecretEntry struct {
@@ -126,17 +127,22 @@ type Cluster struct {
 	queueStatusFn       func() QueueStatus
 	disableAutoPush     bool
 
-	replay       *replayCache
-	largeBodySem chan struct{}
+	replay *replayCache
 
 	msgHandler atomic.Pointer[MessageHandler]
 
 	// rotMu serializa operaciones de rotación, retiro, adopción y readmisión (N12).
 	rotMu sync.Mutex
 
+	// inviteMu separa el alta de un nodo con su código y el borrado de un nodo con la anulación de sus
+	// invitaciones (N9): si se cruzaran, un join empezado antes del retiro devolvería al nodo retirado
+	// la clave nueva. Se toma después de rotMu y antes de mu, nunca durante una petición de red.
+	inviteMu sync.Mutex
+
 	mu               sync.RWMutex
 	privKey          []byte
 	peers            map[string]*peerState
+	peerProofs       uint64                       // autenticaciones de otros nodos; ordena rechazos y sobres válidos
 	inviteSecrets    map[string]inviteSecretEntry // joinKeyID -> secreto en memoria (N3, N4)
 	rotation         *activeRotation
 	removed          bool
@@ -182,6 +188,9 @@ func New(opts Options) (*Cluster, error) {
 	if startedAt.IsZero() {
 		startedAt = nowFn().UTC()
 	}
+	// C6: la hora de un sobre va en milisegundos. Sin truncar también esta, se rechazaría una petición
+	// enviada en el mismo milisegundo del arranque, como la primera copia de configuración tras unirse.
+	startedAt = startedAt.Truncate(time.Millisecond)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
@@ -250,7 +259,6 @@ func New(opts Options) (*Cluster, error) {
 		queueStatusFn:       opts.QueueStatusFn,
 		disableAutoPush:     opts.DisableAutoPush,
 		replay:              newReplayCache(ReplayTTL),
-		largeBodySem:        make(chan struct{}, MaxConcurrentLargeBodies),
 		privKey:             append([]byte(nil), opts.PrivateKey...),
 		peers:               make(map[string]*peerState),
 		inviteSecrets:       make(map[string]inviteSecretEntry),
@@ -489,6 +497,13 @@ func (c *Cluster) recordKeyPersistErr(err error) {
 }
 
 func (c *Cluster) applyRemoteRecords(records []model.Record) (accepted []model.Record, localWinners []model.Record, persistErr error) {
+	c.inviteMu.Lock()
+	defer c.inviteMu.Unlock()
+	return c.applyRemoteRecordsLocked(records)
+}
+
+// applyRemoteRecordsLocked exige inviteMu.
+func (c *Cluster) applyRemoteRecordsLocked(records []model.Record) (accepted []model.Record, localWinners []model.Record, persistErr error) {
 	if len(records) == 0 {
 		return nil, nil, nil
 	}
@@ -505,6 +520,9 @@ func (c *Cluster) applyRemoteRecords(records []model.Record) (accepted []model.R
 			c.dropRemovedPeersLocked()
 		}
 		c.mu.Unlock()
+		if r.Deleted {
+			c.cancelInvitesLocked(r.ID)
+		}
 	}
 	if persistErr != nil {
 		c.mu.Lock()
@@ -529,7 +547,15 @@ func (c *Cluster) confirmPeerKey(nodeID, keyID string) {
 	if c.kr.CurrentKeyID() != keyID {
 		return
 	}
-	c.peerLocked(nodeID).rejoinRequired = false
+	ps := c.peerLocked(nodeID)
+	ps.rejoinRequired = false
+	c.peerProofs++
+	ps.provenAt = c.peerProofs
+	if ps.status == "unauthorized" {
+		// Comparte la clave, pero aún no se sabe si acepta lo que este nodo le envía.
+		ps.status = "unknown"
+		ps.lastError = ""
+	}
 	if c.rotation != nil {
 		delete(c.rotation.failed, nodeID)
 		delete(c.rotation.pending, nodeID)

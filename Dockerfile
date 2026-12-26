@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 FROM --platform=$BUILDPLATFORM node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS panel
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json web/.npmrc ./
@@ -23,8 +21,9 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/heraldmesh ./cmd/heraldmesh \
-    && mkdir -p /out/data \
-    && chown 65532:65532 /out/data
+    && mkdir -p /out/data /out/raiz/tmp \
+    && chown 65532:65532 /out/data \
+    && chmod 1777 /out/raiz/tmp
 
 FROM scratch
 ARG VERSION=dev
@@ -39,6 +38,9 @@ LABEL org.opencontainers.image.title="HeraldMesh" \
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /out/heraldmesh /heraldmesh
 COPY --from=builder --chown=65532:65532 /out/data /data
+# S3: con /data en solo lectura, la base y su -wal se leen desde una copia temporal.
+# Se copia la carpeta padre porque COPY no conserva el modo de la carpeta que se nombra.
+COPY --from=builder /out/raiz/ /
 USER 65532:65532
 VOLUME ["/data"]
 EXPOSE 8080 8081

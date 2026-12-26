@@ -599,3 +599,29 @@ func TestHandlePeer404UnreachableWhenHealthFails(t *testing.T) {
 		}
 	}
 }
+
+// TestRejoinWithCodeForAnotherNode_N8 comprueba que un código para otro nombre se rechaza sin
+// usarlo: el nodo que invita no da de alta ese nombre y la invitación sigue sirviendo a su dueño.
+func TestRejoinWithCodeForAnotherNode_N8(t *testing.T) {
+	t.Parallel()
+	net, nodes, _ := newTestClusterNodes(t, "n1", "n2")
+	n1, n2 := nodes[0], nodes[1]
+
+	inv, err := n1.cl.CreateInvite("n3", "https://n3", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n2.cl.Rejoin(context.Background(), inv.Code); !errors.Is(err, ErrInvalidInvite) {
+		t.Fatalf("esperaba ErrInvalidInvite, obtuve %v", err)
+	}
+	if _, exists := n1.cfg.Snapshot().NodeByID("n3"); exists {
+		t.Fatal("n1 dio de alta n3 con la clave pública de n2")
+	}
+	_, pub3, err := keyring.GenerateNodeKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PerformJoin(context.Background(), net.clientFor("n3"), n1.clock.Now, inv.Code, pub3); err != nil {
+		t.Fatalf("la invitación debía seguir sirviendo a n3: %v", err)
+	}
+}

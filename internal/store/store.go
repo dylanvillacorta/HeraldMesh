@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,10 @@ const (
 	defaultRetryInterval = 5 * time.Second
 	defaultLogInterval   = time.Minute
 	defaultMaxDirty      = 30000
+
+	// Topes de una transacción del escritor (S9). maxBatchBytes cuenta el contenido sin cifrar.
+	maxBatchMessages = 500
+	maxBatchBytes    = 2 << 20
 )
 
 var (
@@ -155,6 +161,7 @@ type Store struct {
 	diskErr          string
 	lastErrAt        time.Time
 	lastLogAt        time.Time
+	unreadable       map[string]struct{} // filas cuyo contenido no se pudo descifrar: se vuelven a escribir enteras (M14)
 	closed           bool
 	notifyCh         chan struct{}
 	flushWaitCh      chan chan error
@@ -279,7 +286,9 @@ func sqliteDSNReadOnly(path string, readOnlyImmutable bool) string {
 	if readOnlyImmutable {
 		return "file:" + escaped + "?mode=ro&immutable=1"
 	}
-	return "file:" + escaped + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)"
+	// S9: el -wal vuelve a 8 MB tras un pico y cada conexión guarda como mucho 2 MB de páginas.
+	return "file:" + escaped + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(FULL)" +
+		"&_pragma=journal_size_limit(8388608)&_pragma=cache_size(-2000)"
 }
 
 // prepareReadOnlyPath crea una copia temporal si existe un archivo -wal con
@@ -325,6 +334,39 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return out.Close()
+}
+
+// makePrivate deja la base y sus auxiliares solo para el usuario del servicio (S0). Crea la base vacía si
+// no existe, porque SQLite usaría el umask y copia sus permisos a -wal y -shm. A los archivos que ya
+// existen solo les quita permisos: no da escritura a una base de solo lectura (S3).
+//
+// Nunca abre un archivo existente: al cerrarlo, POSIX soltaría los bloqueos que SQLite tuviera sobre él.
+func makePrivate(dbPath string) error {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		_ = f.Close()
+	}
+	// Si no se puede crear, el error lo da SQLite al abrirla.
+	var errs []error
+	for _, suf := range []string{"", "-wal", "-shm", "-journal"} {
+		errs = append(errs, RestrictFile(dbPath+suf))
+	}
+	return errors.Join(errs...)
+}
+
+// RestrictFile quita a otros usuarios los permisos sobre path, si existe (S0).
+func RestrictFile(path string) error {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if perm := fi.Mode().Perm(); perm&^0o600 != 0 {
+		return os.Chmod(path, perm&0o600)
+	}
+	return nil
 }
 
 func isCannotOpenError(err error) bool {
@@ -400,6 +442,7 @@ func Open(opts Options) (*Store, error) {
 		dirtyConflicts:   make(map[string]model.Conflict),
 		dirtyConflictSeq: make(map[string]uint64),
 		archives:         make(map[string]pendingArchive),
+		unreadable:       make(map[string]struct{}),
 		diskOK:           !opts.ReadOnly,
 		notifyCh:         make(chan struct{}, 1),
 		flushWaitCh:      make(chan chan error, 16),
@@ -445,6 +488,10 @@ func Open(opts Options) (*Store, error) {
 
 	if err := os.MkdirAll(filepath.Dir(opts.Path), 0o700); err != nil {
 		return nil, fmt.Errorf("crear directorio de datos: %w", err)
+	}
+
+	if err := makePrivate(opts.Path); err != nil {
+		logger.Warn("no se pudieron cerrar los permisos de la base de datos a otros usuarios", "error", err.Error())
 	}
 
 	db, err := sql.Open("sqlite", sqliteDSN(opts.Path, false))
@@ -948,23 +995,59 @@ func (s *Store) EnqueueConflict(c model.Conflict) {
 	}
 }
 
+// flushBatch escribe lo que hay pendiente al empezar, en transacciones de tamaño acotado (S9): una sola
+// con toda la cola cifraría a la vez decenas de MB y dejaría un -wal del mismo tamaño.
 func (s *Store) flushBatch() error {
 	s.mu.Lock()
-	if len(s.dirty) == 0 && len(s.dirtyState) == 0 && len(s.archives) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 {
-		s.mu.Unlock()
+	order := make([]dirtyRef, 0, len(s.dirty)+len(s.dirtyState))
+	for id := range s.dirty {
+		order = append(order, dirtyRef{id: id, seq: s.dirtySeq[id]})
+	}
+	for id := range s.dirtyState {
+		order = append(order, dirtyRef{id: id, seq: s.dirtyStateSeq[id]})
+	}
+	idle := len(order) == 0 && len(s.archives) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0
+	s.mu.Unlock()
+	if idle {
 		return nil
 	}
-	msgs := make([]model.Message, 0, len(s.dirty))
-	msgSeqs := make(map[string]uint64, len(s.dirty))
-	for id, m := range s.dirty {
-		msgs = append(msgs, m.Clone())
-		msgSeqs[id] = s.dirtySeq[id]
+	slices.SortFunc(order, func(a, b dirtyRef) int { return cmp.Compare(a.seq, b.seq) })
+	for {
+		rest, err := s.flushChunk(order)
+		if err != nil || len(rest) == 0 {
+			return err
+		}
+		order = rest
 	}
-	stateMsgs := make([]model.Message, 0, len(s.dirtyState))
-	stateSeqs := make(map[string]uint64, len(s.dirtyState))
-	for id, m := range s.dirtyState {
-		stateMsgs = append(stateMsgs, m.Clone())
-		stateSeqs[id] = s.dirtyStateSeq[id]
+}
+
+// dirtyRef es un mensaje con cambios sin escribir.
+type dirtyRef struct {
+	id  string
+	seq uint64
+}
+
+// flushChunk escribe en una transacción los archivados, los registros y los conflictos pendientes y los
+// primeros mensajes de order, y devuelve los que quedan. Los archivados van siempre por delante: el
+// mensaje nuevo que hereda su ID no se puede escribir antes (M5).
+func (s *Store) flushChunk(order []dirtyRef) ([]dirtyRef, error) {
+	s.mu.Lock()
+	var msgs, stateMsgs []model.Message
+	msgSeqs := make(map[string]uint64)
+	stateSeqs := make(map[string]uint64)
+	size := 0
+	for len(order) > 0 && len(msgSeqs)+len(stateSeqs) < maxBatchMessages && size < maxBatchBytes {
+		id := order[0].id
+		order = order[1:]
+		if m, ok := s.dirty[id]; ok {
+			msgs = append(msgs, m.Clone())
+			msgSeqs[id] = s.dirtySeq[id]
+			size += len(m.Title) + len(m.Message)
+		}
+		if m, ok := s.dirtyState[id]; ok {
+			stateMsgs = append(stateMsgs, m.Clone())
+			stateSeqs[id] = s.dirtyStateSeq[id]
+		}
 	}
 	recs := make([]model.Record, 0, len(s.dirtyRecords))
 	recSeqs := make(map[model.RecordKey]uint64, len(s.dirtyRecords))
@@ -993,24 +1076,25 @@ func (s *Store) flushBatch() error {
 
 	if ro {
 		s.recordDiskError(ErrReadOnly)
-		return ErrReadOnly
+		return nil, ErrReadOnly
 	}
 	if hook != nil {
 		if err := hook(); err != nil {
 			s.recordDiskError(err)
-			return err
+			return nil, err
 		}
 	}
 
 	err := s.writeBatchTx(archives, msgs, stateMsgs, recs, conflicts)
 	if err != nil {
 		s.recordDiskError(err)
-		return err
+		return nil, err
 	}
 
 	// Borrar solo las versiones exactas (por secuencia monótona) que se escribieron.
 	s.mu.Lock()
 	for id, seq := range msgSeqs {
+		delete(s.unreadable, id)
 		if curSeq, ok := s.dirtySeq[id]; ok && curSeq == seq {
 			delete(s.dirty, id)
 			delete(s.dirtySeq, id)
@@ -1044,7 +1128,7 @@ func (s *Store) flushBatch() error {
 		s.diskErr = ""
 	}
 	s.mu.Unlock()
-	return nil
+	return order, nil
 }
 
 // trackDiskResult refleja en DiskStatus el error o recuperación de cualquier
@@ -1112,6 +1196,19 @@ func (s *Store) decryptPayload(msgID, enc string) (messagePayload, error) {
 	return p, nil
 }
 
+func (s *Store) isUnreadable(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.unreadable[id]
+	return ok
+}
+
+func (s *Store) markUnreadable(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unreadable[id] = struct{}{}
+}
+
 func (s *Store) writeBatchTx(archives []pendingArchive, msgs, stateMsgs []model.Message, recs []model.Record, conflicts []model.Conflict) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1169,11 +1266,20 @@ func (s *Store) writeBatchTx(archives []pendingArchive, msgs, stateMsgs []model.
 }
 
 func (s *Store) upsertMessageTx(tx *sql.Tx, m model.Message) error {
+	var existingCreatedStr, existingHash string
+	err := tx.QueryRow(`SELECT created_at, body_hash FROM messages WHERE id = ?`, m.ID).Scan(&existingCreatedStr, &existingHash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("comprobar mensaje %s: %w", m.ID, err)
+	}
+	if err == nil && existingCreatedStr == m.CreatedAt && existingHash == m.BodyHash && !s.isUnreadable(m.ID) {
+		// El contenido ya está guardado y no cambia: volver a cifrarlo y escribirlo en cada intento o
+		// cambio de dueño multiplicaría el trabajo del disco (S9).
+		return s.updateMessageStateTx(tx, m)
+	}
 	// M5: si ya existe en SQLite una fila con el mismo ID cuya fecha de creación
 	// difiere en 24h o más (por ejemplo porque el viejo ya salió de memoria),
 	// archivar primero la fila vieja en lugar de sobrescribirla.
-	var existingCreatedStr string
-	if err := tx.QueryRow(`SELECT created_at FROM messages WHERE id = ?`, m.ID).Scan(&existingCreatedStr); err == nil {
+	if err == nil {
 		if exT, err1 := model.ParseTime(existingCreatedStr); err1 == nil {
 			if newT, err2 := model.ParseTime(m.CreatedAt); err2 == nil {
 				diff := newT.Sub(exT)

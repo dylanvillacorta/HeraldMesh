@@ -62,7 +62,9 @@ export async function startWorkerServer({ workerPath, nodeMap, host = "127.0.0.1
 
   const server = http.createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? `${host}:${port}`}`);
+      // Como Cloudflare por defecto (RFC 3986): se resuelven los «..» y se conservan las barras dobles.
+      // La ruta se concatena porque, como URL relativa, «//notify» sería el host «notify».
+      const reqUrl = new URL(`http://${req.headers.host ?? `${host}:${port}`}${req.url ?? "/"}`);
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (v === undefined) continue;

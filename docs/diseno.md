@@ -52,7 +52,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   contenido alterado. La hora y el ID se comprueban **después** de autenticar, para que un tercero no pueda llenar la
   memoria de ID.
 - **C6. Repetición.** Los ID se recuerdan 150 segundos. Tras reiniciar se pierde esa memoria, así que se rechaza
-  cualquier petición con hora anterior al arranque del proceso.
+  cualquier petición con hora anterior al arranque del proceso. Límite aceptado: un sobre capturado de un nodo con el
+  reloj adelantado se puede repetir una vez tras un reinicio, dentro de esos 60 segundos; fusionar dos veces lo mismo no
+  cambia nada.
 - **C7. Almacenamiento.** `secret_enc` y `payload_enc` llevan delante el `key_id` y autentican el ID de su registro,
   para que un secreto no pueda moverse a otra fila.
 - **C8. Identidad del nodo.** Cada nodo genera un par X25519. La pública va en `nodes`; la privada, en `local`,
@@ -61,8 +63,11 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   Si la respuesta trae un sobre válido, se usa la hora del sobre, porque Cloudflare pone su propia `Date`.
   Un desvío mayor de 30 segundos produce un aviso en el panel; mayor de 60, un aviso grave.
 - **C10. Límite de `/sync`.** Cuerpo de hasta 16 MB. Plazo de 10 segundos por petición saliente, salvo que se indique
-  otro. Un cuerpo de más de 1 MB, o sin longitud declarada, espera turno: como mucho 4 a la vez, para que nadie agote la
-  memoria sin tener la clave. El cliente no sigue redirecciones.
+  otro. El cliente no sigue redirecciones. Quien no tiene la clave no puede agotar la memoria ni las conexiones:
+  todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 32 MB, contado por lo que de verdad se ha
+  recibido y no por lo declarado; todo cuerpo, también el pequeño, debe llegar a un ritmo mínimo; y una conexión que
+  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta. El
+  puerto público admite 512 conexiones a la vez.
 
 ## 3. Unión y retiro de nodos
 
@@ -86,7 +91,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 - **N8. Volver a unirse.** Un nodo ya configurado puede pegar un código nuevo desde su pantalla de clúster. Conserva
   sus mensajes y fusiona la configuración con R4 y R5.
 - **N9. Quitar un nodo.** Un nodo no puede quitarse a sí mismo. Al quitar otro: se marca como borrado, se le avisa con
-  la clave vieja (mejor esfuerzo, 3 segundos), se genera la clave nueva con época + 1 y se reparte con `key_rotate`.
+  la clave vieja (mejor esfuerzo, 3 segundos), se genera la clave nueva con época + 1 y se reparte con `key_rotate`. Las
+  invitaciones sin usar para ese nombre quedan anuladas, también en los demás nodos cuando reciben el borrado.
 - **N10. `key_rotate`.** Va en un sobre cifrado con la clave anterior. Dentro, la clave nueva va envuelta con una clave
   derivada del secreto X25519 entre el nodo que rota y el que recibe. El nodo retirado conoce la clave anterior, pero
   no puede abrir el envoltorio ni fabricar uno válido en nombre de otro. Incluye la lista de registros de nodos.
@@ -104,6 +110,10 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   el proceso se hubiera reiniciado. Un nodo readmitido después de terminada la rotación no se vuelve a quitar. Si un
   nodo rota otra vez antes de terminar el reparto, a cada pendiente le envía la clave nueva en un sobre con la última
   clave que ese nodo tiene, también si ya se le había marcado como «debe volver a unirse».
+  **Límite.** Volver a rotar le toca solo a quien borró al nodo. Con hasta tres nodos, lo que admite esta versión, basta
+  salvo en los retiros cruzados: dos nodos incomunicados que se quitan entre sí, o cada uno a otro distinto. Entonces
+  vale la lista de quien tenga el par mayor; quien quede fuera vuelve a unirse, y el administrador revisa la lista de
+  nodos y repite el retiro que falte, lo que crea otra clave.
 - **N14. Recifrado.** Al adoptar una clave, el nodo escribe primero `cluster.key` con la actual y la anterior, y después
   vuelve a cifrar secretos, mensajes y clave privada en una transacción. Si se corta a la mitad, al arrancar lee con
   cualquiera de las dos y termina el trabajo. La clave anterior se conserva 3 minutos desde la adopción, también tras un
@@ -154,9 +164,9 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   enteros, mínimo 1. El token define su límite entre 1 y 6 000.
 - **M12. Tokens inválidos.** Hasta 60 por minuto en todo el nodo; después, 429 a los inválidos. Los válidos no se ven
   afectados.
-- **M13. Capacidad.** 10 000 mensajes propios pendientes y 128 MB de contenido en memoria, contando también el de los
+- **M13. Capacidad.** 10 000 mensajes propios pendientes y 32 MB de contenido en memoria, contando también el de los
   terminados que aún no se pueden liberar (M14). Al superar cualquiera, 503.
-  Las copias de otros nodos cuentan aparte, hasta 20 000 y 128 MB; llena, no se confirma la copia.
+  Las copias de otros nodos cuentan aparte, hasta 20 000 y 32 MB; llena, no se confirma la copia.
 - **M14. Memoria.** Un mensaje terminado conserva su contenido en memoria solo mientras falte escribirlo en disco o
   falten confirmaciones de `msg_done`. Después queda un resumen (ID, huella, fechas, dueño, turno y estados) hasta
   cumplir 24 horas desde su creación. El detalle, el historial y el reintento manual toman el contenido de SQLite. Un
@@ -232,6 +242,7 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 
 ## 5. Almacenamiento
 
+- **S0. Permisos.** La base y sus archivos auxiliares se crean solo para el usuario del servicio (0600).
 - **S1. Escritura.** Los mensajes se escriben en segundo plano por lotes. El envío y la respuesta nunca esperan a
   SQLite.
 - **S2. Disco con error.** El nodo sigue funcionando desde memoria, anota el error una vez por minuto en el log, avisa
@@ -253,15 +264,24 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   copia con la fecha en el nombre. Los archivos `-wal` y `-shm` que queden de una base que ya no está se apartan igual,
   porque SQLite los aplicaría a la base nueva.
 
+- **S9. Consumo.** El servicio cabe en un servidor pequeño: en reposo no pasa de unas decenas de MB, también tras el
+  asistente, un inicio de sesión o un pico de carga, porque devuelve al sistema la memoria que ya no usa; y con todas
+  las colas llenas se queda por debajo del límite que fija `compose.yaml` (384 MB). El reposo crece con los mensajes de
+  las últimas 24 horas, por los resúmenes de M14. `compose.yaml` también limita los búferes de red del contenedor, que
+  cuentan en ese límite; supone que quien se conecta es `cloudflared`, en la misma máquina. Los registros de los contenedores rotan y
+  tienen tope. El espacio que libera la purga se reutiliza.
+
 ## 6. Panel y API privada
 
 - **P1. Código inicial.** Ocho caracteres sin ambiguos, en formato `XXXX-XXXX`. Se imprime en el log en cada arranque
   sin configurar, y cambia en cada arranque. Tras 10 intentos fallidos se genera otro y se imprime.
-- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; hasta 2 cálculos a la vez.
+- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; un cálculo a la vez.
 - **P3. Sesión.** ID aleatorio de 32 bytes; en SQLite solo su hash. Dura 12 horas y no se comparte entre nodos. Si el
   disco falla, la sesión vive en memoria. Cookie `hm_session` con `HttpOnly`, `SameSite=Strict` y `Path=/`.
 - **P4. Origen.** Todo método distinto de `GET` y `HEAD` exige la cabecera `Origin` con el mismo host y puerto que
-  `Host`; si falta o no coincide, 403. Vale también para `/api/setup` y `/api/login`.
+  `Host`; si falta o no coincide, 403. Vale también para `/api/setup` y `/api/login`. En todos los métodos, `Host` debe
+  ser `localhost` o una dirección IP; con cualquier otro nombre, 403: así una página ajena no puede hacer que su dominio
+  apunte al panel.
 - **P5. Fuerza bruta.** Diez intentos fallidos de inicio de sesión por minuto en el nodo; después, 429. Un usuario
   inexistente tarda lo mismo que una contraseña errónea.
 - **P6. Cabeceras.** `Content-Security-Policy` que solo permite el propio origen, `X-Content-Type-Options: nosniff`,

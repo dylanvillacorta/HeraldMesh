@@ -26,6 +26,7 @@ Está pensada para seguirla de principio a fin sin conocer la arquitectura inter
   - Arquitectura `amd64` (`x86_64`) o `arm64` (`aarch64`).
   - Acceso saliente a internet por HTTPS (443) y SMTP si usas correo (465 o 587). **No necesitas abrir puertos entrantes** en el router ni en el cortafuegos.
   - Acceso por SSH para administrar el panel.
+  - Unos 512 MB de memoria libre y 2 GB de disco libre (detalle en la sección 1.1).
   - `unzip`, para abrir el paquete de despliegue (`sudo apt install unzip` en Debian o Ubuntu).
 - **Cuenta gratuita de Cloudflare** con tu dominio `tudominio.com` activo.
 - **En tu equipo local** (para publicar el Worker y comprobar el despliegue):
@@ -37,6 +38,27 @@ Está pensada para seguirla de principio a fin sin conocer la arquitectura inter
 - **Un canal de notificación listo** (al menos uno):
   - **Telegram:** token del bot (`@BotFather`) y `chat_id`.
   - **Correo (SMTP):** servidor, puerto (`465` TLS o `587` STARTTLS), usuario, contraseña, remitente y destinatarios.
+
+### 1.1 Memoria, procesador y disco
+
+Medido en cada nodo de un clúster de dos, con canales falsos y dos procesadores. El porcentaje es de un procesador.
+
+| Situación | Memoria | Procesador |
+| :--- | :--- | :--- |
+| En reposo, recién configurado | 17 MB | 0 % |
+| 1 mensaje por segundo | 20 MB | 0,2 % |
+| 50 mensajes por segundo | 27 MB | 5–8 % |
+| 500 mensajes por segundo | 53–60 MB | 28–46 % |
+| En reposo tras unos 15 000 mensajes en el día | 40–44 MB | 0 % |
+| En reposo tras unos 28 000 mensajes en el día | 67–71 MB | 0 % |
+| Canal caído y 12 000 mensajes de 1 KB esperando | 118–123 MB | 28–55 % |
+| Colas llenas | 240 MB (pico de 252 MB) | 5–22 % |
+
+- `compose.yaml` pone a `heraldmesh` un techo de **384 MB**. Es un límite, no una reserva.
+- `cloudflared` va aparte: 35 MB medidos sin conexión con Cloudflare. Con tráfico real puede ser algo más.
+- **Disco por mensaje y nodo:** 1,5 KB para un texto de 500 bytes, 2,7 KB para 1 KB y 79 KB para 60 KB. Con 1000 mensajes
+  cortos al día y 30 días de historial son unos 46 MB. El historial se ajusta en el panel, de 1 a 365 días.
+- **Disco fijo:** unos 125 MB de imágenes y, como mucho, 60 MB de registros, que rotan solos.
 
 ---
 
@@ -463,7 +485,10 @@ Gracias a `stop_grace_period: 30s`, el nodo saliente cede sus pendientes al sigu
    cd ~/heraldmesh
    docker compose down
    ```
-4. Si el nodo retirado pudo quedar comprometido, rota también los tokens de cliente y las credenciales de los canales (Telegram/SMTP).
+4. Si el nodo retirado pudo quedar **comprometido**, quitarlo no basta: tuvo la configuración completa y pudo cambiarla antes.
+   - Revisa en **Clúster** que solo aparezcan nodos tuyos y con la dirección correcta. Quita los que no reconozcas.
+   - Revisa clientes, destinos y rutas, y rota los tokens de cliente y las credenciales de los canales (Telegram/SMTP).
+   - Ante la duda, crea un clúster nuevo con volúmenes vacíos: cambia también la clave y la contraseña del administrador.
 
 > Si algún nodo estuvo apagado durante el retiro, no recibirá la clave nueva y deberás volver a unirlo con una invitación nueva (`rejoin`).
 
@@ -476,7 +501,7 @@ Gracias a `stop_grace_period: 30s`, el nodo saliente cede sus pendientes al sigu
 | Los nodos no sincronizan y `/sync` devuelve `404` | Reloj desfasado más de 60 s, clave rotada mientras el nodo estaba apagado, o `credentials.json` incorrecto | Comprueba `timedatectl status` (sección 2). Si estuvo apagado durante un retiro, vuelve a unirlo desde **Clúster**. |
 | `heraldmesh` no arranca y menciona `cluster.key` | Existe `heraldmesh.db` pero falta `cluster.key` o no coincide con la clave que cifró los secretos (S7) | Restaura la copia de `cluster.key` en `/data` con permisos `600` y dueño `65532:65532`. |
 | El panel no carga en `http://127.0.0.1:8081` | El túnel SSH no está abierto o el contenedor no está sano | Revisa `ssh -L 8081:127.0.0.1:8081 ...` y `docker compose ps` / `docker compose logs heraldmesh`. |
-| Error `403 bad_origin` en el panel | La cabecera `Origin` no coincide con el `Host` (por ejemplo, proxy intermedio o dirección distinta) | Accede directamente a `http://127.0.0.1:8081` (o el mismo puerto local del túnel SSH). |
+| Error `403 bad_origin` en el panel | Entraste con un nombre en vez de `localhost` o una IP, o hay un proxy intermedio que cambia `Origin` o `Host` | Accede directamente a `http://127.0.0.1:8081` (o el mismo puerto local del túnel SSH). |
 | `POST /notify` devuelve `503` desde un único nodo | El canal externo (Telegram/SMTP) está caído o inaccesible | Revisa el estado del destino en el panel; un solo nodo no devuelve `202`. |
 | `POST /notify` devuelve `401` tras crear un token | El token aún no se sincronizó a todos los nodos o está pausado/revocado | Espera unos segundos (el Worker reintenta en otro nodo) y confirma que el token y el cliente estén habilitados. |
 | Cloudflare devuelve error `1027` | Se agotó la cuota gratuita diaria de 100 000 peticiones del Worker | Espera al reinicio diario (00:00 UTC). Los clientes que admitan varias URL pueden usar `n1` y `n2` como respaldo. |

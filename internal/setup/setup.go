@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -56,8 +57,9 @@ var (
 	// ErrInvalidUsername indica que el nombre de usuario es inválido.
 	ErrInvalidUsername = errors.New("el nombre de usuario debe tener entre 1 y 64 caracteres")
 
-	// Semáforo global para limitar Argon2id a 2 cálculos simultáneos (P2).
-	argon2Sem = make(chan struct{}, 2)
+	// argon2Sem limita Argon2id a un cálculo a la vez (P2): dos no caben junto a las colas llenas en
+	// la memoria del contenedor (S9).
+	argon2Sem = make(chan struct{}, 1)
 
 	// Hash Argon2id constante (m=65536, t=3, p=1) para igualar tiempos ante usuarios
 	// inexistentes desde el primer intento sin cálculo previo en ejecución (P5).
@@ -93,7 +95,7 @@ func ValidatePassword(password string) error {
 }
 
 // HashPassword calcula el hash Argon2id (64 MB, 3 iteraciones, 1 hilo)
-// respetando el máximo de 2 cálculos concurrentes (P2).
+// respetando el máximo de cálculos simultáneos (P2).
 func HashPassword(password string) (string, error) {
 	if err := ValidatePassword(password); err != nil {
 		return "", err
@@ -151,7 +153,15 @@ func DummyVerify(password string) {
 
 func computeArgon2id(password, salt []byte, timeCost, memory uint32, threads uint8, keyLen uint32) []byte {
 	argon2Sem <- struct{}{}
-	defer func() { <-argon2Sem }()
+	// S9: el turno acaba cuando los 64 MB han vuelto al sistema. Go tardaría minutos en devolverlos y,
+	// con varios inicios de sesión seguidos, se juntarían los de uno con los del siguiente. Va aparte
+	// para no retrasar la respuesta.
+	defer func() {
+		go func() {
+			debug.FreeOSMemory()
+			<-argon2Sem
+		}()
+	}()
 	return argon2.IDKey(password, salt, timeCost, memory, threads, keyLen)
 }
 
@@ -377,6 +387,8 @@ func backupExistingFile(path string, now time.Time) error {
 		return fmt.Errorf("comprobar archivo previo %s: %w", filepath.Base(path), err)
 	}
 	backupPath := fmt.Sprintf("%s.%s.bak", path, now.UTC().Format("20060102T150405.000000000Z"))
+	// S0: contiene datos o claves de antes. Que no se puedan cerrar los permisos no impide apartarlo.
+	_ = store.RestrictFile(path)
 	if err := os.Rename(path, backupPath); err != nil {
 		return fmt.Errorf("respaldar archivo previo %s: %w", filepath.Base(path), err)
 	}

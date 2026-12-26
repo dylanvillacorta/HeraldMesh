@@ -11,7 +11,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:18081',
+      // P4: el nodo exige que Origin y Host coincidan; por defecto Vite solo cambia Host.
+      '/api': { target: 'http://127.0.0.1:18081', changeOrigin: false },
     },
   },
 });

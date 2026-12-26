@@ -45,6 +45,9 @@ func (c *Cluster) CreateInvite(nodeID, nodeURL string, rejoin bool) (InviteResul
 	if err := model.ValidateNodeURL(nodeURL); err != nil {
 		return InviteResult{}, err
 	}
+
+	c.inviteMu.Lock()
+	defer c.inviteMu.Unlock()
 	// N7: no se puede invitar con el nombre de un nodo activo salvo readmisión.
 	if _, exists := c.state.Snapshot().NodeByID(nodeID); exists && !rejoin {
 		return InviteResult{}, ErrNodeExists
@@ -103,17 +106,36 @@ func (c *Cluster) DeleteInvite(nodeID string) error {
 	if c.store.IsReadOnly() {
 		return ErrReadOnly
 	}
+	c.inviteMu.Lock()
+	defer c.inviteMu.Unlock()
 	if err := c.store.DeleteInvite(nodeID); err != nil {
 		return err
 	}
+	c.forgetInviteSecretsLocked(nodeID)
+	return nil
+}
+
+// cancelInvitesLocked anula las invitaciones sin usar de un nodo retirado (N9). Exige inviteMu. Basta
+// con olvidar el secreto para que el código no valga, así que un fallo de disco no detiene el retiro:
+// lo que quede en SQLite se borra al reiniciar (N3).
+func (c *Cluster) cancelInvitesLocked(nodeID string) {
+	c.forgetInviteSecretsLocked(nodeID)
+	if c.store == nil || c.store.IsReadOnly() {
+		return
+	}
+	if err := c.store.DeleteInvite(nodeID); err != nil {
+		c.logger.Warn("no se pudieron borrar del disco las invitaciones anuladas de un nodo retirado", "node_id", nodeID, "error", err.Error())
+	}
+}
+
+func (c *Cluster) forgetInviteSecretsLocked(nodeID string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	for k, v := range c.inviteSecrets {
 		if v.nodeID == nodeID {
 			delete(c.inviteSecrets, k)
 		}
 	}
-	c.mu.Unlock()
-	return nil
 }
 
 // PerformJoin ejecuta el intercambio cifrado join contra el nodo invitador (N4, N5).
@@ -230,9 +252,18 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	if c.store != nil && c.store.IsReadOnly() {
 		return RejoinResult{}, ErrReadOnly
 	}
+	// Un código para otro nombre se rechaza antes de usarlo: el nodo que invita daría de alta ese
+	// nombre con la clave pública de este nodo y la invitación quedaría gastada.
+	payload, _, err := DecodeInviteCode(inviteCode)
+	if err != nil {
+		return RejoinResult{}, fmt.Errorf("%w: %v", ErrInvalidInvite, err)
+	}
+	if payload.NodeID != c.nodeID {
+		return RejoinResult{}, fmt.Errorf("%w: el código es para el nodo %s, no para %s", ErrInvalidInvite, payload.NodeID, c.nodeID)
+	}
 	// N14: comprobarlo antes de unirse, para no gastar una invitación que no se podría aprovechar.
 	c.rotMu.Lock()
-	err := c.ensureReencryptedLocked()
+	err = c.ensureReencryptedLocked()
 	c.rotMu.Unlock()
 	if err != nil {
 		return RejoinResult{}, err
@@ -245,9 +276,6 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	jr, err := PerformJoin(ctx, c.httpClient, c.now, inviteCode, pub)
 	if err != nil {
 		return RejoinResult{}, err
-	}
-	if jr.NodeID != c.nodeID {
-		return RejoinResult{}, fmt.Errorf("%w: el código es para el nodo %s, no para %s", ErrInvalidInvite, jr.NodeID, c.nodeID)
 	}
 	if err := c.adoptJoinedKey(jr); err != nil {
 		return RejoinResult{}, err
@@ -292,6 +320,10 @@ func (c *Cluster) adoptJoinedKey(jr JoinClientResult) error {
 			return fmt.Errorf("guardar cluster.key en readmisión: %w", err)
 		}
 	}
+	// N9: con la clave nueva ya vigente, ningún código anterior puede valer para un nodo que los
+	// registros recibidos dan por retirado.
+	c.inviteMu.Lock()
+	defer c.inviteMu.Unlock()
 	if err := c.kr.ForceRotateAt(jr.Epoch, jr.RotatedBy, jr.Key, now); err != nil {
 		return fmt.Errorf("adoptar clave en readmisión: %w", err)
 	}
@@ -313,7 +345,7 @@ func (c *Cluster) adoptJoinedKey(jr JoinClientResult) error {
 	c.mu.Unlock()
 
 	c.tryReencrypt()
-	c.applyRemoteRecords(jr.Records)
+	c.applyRemoteRecordsLocked(jr.Records)
 
 	if mustRerotate {
 		// N13: un nodo retirado aquí mientras estábamos aislados tiene la clave recién adoptada.
@@ -408,6 +440,7 @@ func (c *Cluster) initiateRotationLocked(removedNode string) (RotationStatus, st
 
 	var deletedRec *model.Record
 	if removedNode != "" {
+		c.inviteMu.Lock()
 		rec, err := c.state.EditLocal(model.KindNode, removedNode, func(cur model.Record) (any, bool, error) {
 			var d model.NodeData
 			if err := json.Unmarshal(cur.Data, &d); err != nil {
@@ -415,6 +448,10 @@ func (c *Cluster) initiateRotationLocked(removedNode string) (RotationStatus, st
 			}
 			return d, true, nil
 		})
+		if err == nil {
+			c.cancelInvitesLocked(removedNode)
+		}
+		c.inviteMu.Unlock()
 		if err != nil {
 			revertKeyFile()
 			return RotationStatus{}, "", nil, nil, err
