@@ -104,7 +104,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 // softMemoryLimit es la memoria de Go a partir de la que recolecta con más frecuencia en vez de crecer
 // (S9). Está por encima de lo que ocupan de verdad las colas llenas, así que no cuesta nada en el uso
 // normal, y por debajo del mem_limit de compose.yaml, que también cuenta los búferes de red.
-const softMemoryLimit = 256 << 20
+const softMemoryLimit = 240 << 20
 
 // limitMemory pone el límite, salvo que el operador lo decida con GOMEMLIMIT.
 func limitMemory() {

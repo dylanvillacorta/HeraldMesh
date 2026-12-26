@@ -34,7 +34,7 @@ func PublicLimits() Limits {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    32 << 10,
-		MaxConns:          1024,
+		MaxConns:          512,
 	}
 }
 
