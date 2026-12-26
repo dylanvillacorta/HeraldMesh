@@ -5,5 +5,4 @@ package deps
 import (
 	_ "github.com/nicholas-fedor/shoutrrr"
 	_ "golang.org/x/crypto/argon2"
-	_ "modernc.org/sqlite"
 )
