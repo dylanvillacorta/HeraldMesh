@@ -20,14 +20,10 @@ const (
 	// DefaultBodyTimeout es el plazo para recibir entero el cuerpo de una petición. Coincide con el
 	// que se da a sí mismo un nodo cuando llama a otro (C10).
 	DefaultBodyTimeout = 10 * time.Second
-	// DefaultLargeBodyGrace y DefaultLargeBodyRate fijan el ritmo mínimo de un cuerpo de /sync que
-	// ocupa uno de los cuatro turnos de C10. El ritmo es el que haría falta para enviar 1 MB, el
-	// menor de los que piden turno, justo dentro del plazo.
+	// DefaultLargeBodyGrace y DefaultLargeBodyRate fijan el ritmo mínimo de todo cuerpo de /sync,
+	// también el pequeño (C10). El ritmo es el que hace falta para enviar 1 MB dentro del plazo.
 	DefaultLargeBodyGrace = 2 * time.Second
 	DefaultLargeBodyRate  = 100 << 10
-
-	// maxSmallSyncBody es el tamaño declarado hasta el que /sync no pide turno (C10).
-	maxSmallSyncBody = 1 << 20
 )
 
 // Notifier acepta un mensaje ya validado y espera su resultado. Lo cumple *delivery.Engine.
@@ -55,6 +51,8 @@ type Options struct {
 	BodyTimeout    time.Duration
 	LargeBodyGrace time.Duration
 	LargeBodyRate  int64
+	// SyncMemory es el máximo que comparten los cuerpos de /sync (0 usa DefaultSyncMemory).
+	SyncMemory int64
 }
 
 type handler struct {
@@ -65,6 +63,8 @@ type handler struct {
 	bodyTimeout    time.Duration
 	largeBodyGrace time.Duration
 	largeBodyRate  int64
+
+	sync *syncReceiver // C10
 
 	tokens  *rateLimiter // M11
 	invalid *rateLimiter // M12
@@ -100,6 +100,11 @@ func New(opts Options) http.Handler {
 	if h.largeBodyRate <= 0 {
 		h.largeBodyRate = DefaultLargeBodyRate
 	}
+	memory := opts.SyncMemory
+	if memory <= 0 {
+		memory = DefaultSyncMemory
+	}
+	h.sync = newSyncReceiver(memory)
 	return h
 }
 
@@ -134,36 +139,6 @@ func serveHealth(w http.ResponseWriter, r *http.Request) {
 func notFound(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
-}
-
-func (h *handler) serveSync(w http.ResponseWriter, r *http.Request) {
-	rt := h.runtime()
-	if r.Method != http.MethodPost || rt == nil || rt.Sync == nil {
-		notFound(w)
-		return
-	}
-	defer func() {
-		if v := recover(); v != nil {
-			if v == http.ErrAbortHandler {
-				panic(v)
-			}
-			h.logPanic("/sync", v)
-			// Un 404 diría al otro nodo que no comparte la clave; cortar la conexión, que hubo un fallo.
-			panic(http.ErrAbortHandler)
-		}
-	}()
-
-	body := &timedBody{
-		rc:   r.Body,
-		ctl:  http.NewResponseController(w),
-		hard: time.Now().Add(h.bodyTimeout),
-	}
-	if r.ContentLength < 0 || r.ContentLength > maxSmallSyncBody {
-		// C10: este cuerpo ocupa un turno; se le exige avanzar para no retenerlo gota a gota.
-		body.grace, body.rate = h.largeBodyGrace, h.largeBodyRate
-	}
-	r.Body = body
-	rt.Sync.ServeHTTP(w, r)
 }
 
 // logPanic registra un fallo inesperado sin su valor, que podría contener datos de la petición (G2).

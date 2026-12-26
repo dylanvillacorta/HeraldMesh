@@ -1,7 +1,6 @@
 package cluster
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -30,21 +29,15 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// C10: cuerpos mayores de 1 MB o sin longitud declarada esperan turno (máximo 4 a la vez).
-	rawBody, readOK := c.readLimitedSyncBody(w, r)
+	rawBody, readOK := readSyncBody(w, r)
 	if !readOK {
 		rejectSync(w)
 		return
 	}
 
+	// Unmarshal también rechaza cualquier contenido detrás del objeto y no copia el cuerpo.
 	var env Envelope
-	dec := json.NewDecoder(bytes.NewReader(rawBody))
-	if err := dec.Decode(&env); err != nil {
-		rejectSync(w)
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if err := json.Unmarshal(rawBody, &env); err != nil {
 		rejectSync(w)
 		return
 	}
@@ -91,6 +84,7 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectSync(w)
 		return
 	}
+	releaseSyncBody(r, &env)
 
 	now := c.now().UTC()
 	tsTime := time.UnixMilli(env.TS).UTC()
@@ -184,21 +178,21 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.writeSealedResponse(w, resKey, resKeyID, env.From, env.ID, respPayload)
 }
 
-func (c *Cluster) readLimitedSyncBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	if r.ContentLength < 0 || r.ContentLength > MaxUnthrottledBodyBytes {
-		select {
-		case c.largeBodySem <- struct{}{}:
-			defer func() { <-c.largeBodySem }()
-		case <-r.Context().Done():
-			return nil, false
-		}
+// readSyncBody devuelve el cuerpo. El puerto público lo entrega ya recibido y con la memoria acotada
+// (C10); en ese caso se usa sin copiarlo.
+func readSyncBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if whole, ok := r.Body.(interface{ Bytes() []byte }); ok {
+		return whole.Bytes(), true
 	}
-	limited := http.MaxBytesReader(w, r.Body, MaxEnvelopeBytes)
-	rawBody, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, false
-	}
-	return rawBody, true
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxEnvelopeBytes))
+	return rawBody, err == nil
+}
+
+// releaseSyncBody suelta el cuerpo y su copia cifrada en cuanto el sobre está autenticado: lo que
+// sigue puede tardar y no debe quitar memoria a otras peticiones (C10).
+func releaseSyncBody(r *http.Request, env *Envelope) {
+	env.Data = ""
+	_ = r.Body.Close()
 }
 
 func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope) {
@@ -232,6 +226,7 @@ func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope
 		rejectSync(w)
 		return
 	}
+	releaseSyncBody(r, &env)
 
 	now := c.now().UTC()
 	tsTime := time.UnixMilli(env.TS).UTC()

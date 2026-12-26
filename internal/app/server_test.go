@@ -125,7 +125,7 @@ func TestSyncLargeBodiesUnderDrip(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer close(stop)
-	for range cluster.MaxConcurrentLargeBodies {
+	for range 4 {
 		conn := b.dial()
 		fmt.Fprintf(conn, "POST /sync HTTP/1.1\r\nHost: n\r\nContent-Length: %d\r\n\r\n", 15<<20)
 		wg.Go(func() {
@@ -141,7 +141,7 @@ func TestSyncLargeBodiesUnderDrip(t *testing.T) {
 			}
 		})
 	}
-	time.Sleep(50 * time.Millisecond) // los cuatro turnos están cogidos
+	time.Sleep(50 * time.Millisecond) // los cuatro han empezado
 
 	// Un sobre de 15 MB inválido: 404 significa que se leyó entero y se examinó.
 	started := time.Now()

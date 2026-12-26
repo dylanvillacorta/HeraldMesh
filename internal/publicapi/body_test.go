@@ -2,6 +2,7 @@ package publicapi
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -40,21 +41,18 @@ func drip(conn net.Conn, stop <-chan struct{}) {
 	}
 }
 
-// C10: un cuerpo grande, o sin longitud, enviado gota a gota pierde su turno mucho antes del plazo.
-func TestSlowLargeSyncBodyLosesTurn(t *testing.T) {
+// C10: un cuerpo enviado gota a gota, del tamaño que sea, se corta mucho antes del plazo y sin un 404
+// que el otro nodo confundiría con una clave distinta.
+func TestSlowSyncBodyIsCut(t *testing.T) {
 	headers := map[string]string{
-		"declarado grande": fmt.Sprintf("Content-Length: %d\r\n\r\n", 2<<20),
-		"sin longitud":     "Transfer-Encoding: chunked\r\n\r\nfffff\r\n",
+		"declarado grande":  fmt.Sprintf("Content-Length: %d\r\n\r\n", 2<<20),
+		"declarado pequeño": "Content-Length: 60000\r\n\r\n",
+		"sin longitud":      "Transfer-Encoding: chunked\r\n\r\nfffff\r\n",
 	}
 	for name, tail := range headers {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, func(o *Options) { o.LargeBodyGrace = 80 * time.Millisecond })
-			readErr := make(chan error, 1)
-			f.sync = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, err := io.ReadAll(r.Body)
-				readErr <- err
-				notFound(w)
-			})
+			f.sync = http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("llegó un cuerpo a medias") })
 			srv := httptest.NewServer(f.handler)
 			defer srv.Close()
 			conn := dial(t, srv)
@@ -63,17 +61,14 @@ func TestSlowLargeSyncBodyLosesTurn(t *testing.T) {
 			defer close(stop)
 			go drip(conn, stop)
 
-			start := time.Now()
-			select {
-			case err := <-readErr:
-				if err == nil {
-					t.Fatal("la lectura terminó sin error")
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("el cuerpo gota a gota sigue reteniendo el turno")
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			raw, err := io.ReadAll(conn)
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
+				t.Error("la conexión sigue abierta")
 			}
-			if took := time.Since(start); took > time.Second {
-				t.Errorf("tardó %v en soltar el turno", took)
+			if len(raw) != 0 {
+				t.Errorf("respondió %q", raw)
 			}
 		})
 	}

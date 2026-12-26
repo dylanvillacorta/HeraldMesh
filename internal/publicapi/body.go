@@ -14,15 +14,15 @@ const bodyReadChunk = 64 << 10
 // timedBody pone plazo a la recepción de un cuerpo. Con rate mayor que cero exige además un ritmo
 // mínimo: desde la primera lectura concede grace y, a partir de ahí, un segundo por cada rate bytes
 // recibidos, sin pasar nunca de hard.
-//
-// La primera lectura llega cuando el lector ya tiene su turno (C10), así que la espera del turno no
-// cuenta como lentitud, aunque sí consume el plazo total.
 type timedBody struct {
 	rc    io.ReadCloser
 	ctl   *http.ResponseController
 	hard  time.Time
 	grace time.Duration
 	rate  int64
+	// check, si existe, puede impedir cada lectura. Se consulta con el plazo ya puesto: así, quien
+	// quiera interrumpir marca primero y vence el plazo después, sin que una lectura nueva lo reponga.
+	check func() error
 
 	started  time.Time
 	received int64
@@ -51,6 +51,12 @@ func (b *timedBody) Read(p []byte) (int, error) {
 		b.set = deadline
 	}
 
+	if b.check != nil {
+		if err := b.check(); err != nil {
+			return 0, err
+		}
+	}
+
 	if len(p) > bodyReadChunk {
 		p = p[:bodyReadChunk]
 	}
@@ -65,6 +71,9 @@ func (b *timedBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// excuse descuenta del ritmo una espera que no fue culpa de quien envía.
+func (b *timedBody) excuse(d time.Duration) { b.started = b.started.Add(d) }
 
 func (b *timedBody) Close() error { return b.rc.Close() }
 

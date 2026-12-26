@@ -8,11 +8,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -665,62 +663,5 @@ func TestQA17_ClockSkewPrefersEnvelopeTimestamp(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("QA#17: debía avisar clock_skew usando el TS del sobre válido, obtuve %+v", st.Warnings)
-	}
-}
-
-// blockingReader cuenta cuántos cuerpos se están leyendo. Se descuenta al devolver EOF, antes de que
-// el servidor pueda ceder el turno, para no contar a la vez al que acaba y al que empieza.
-type blockingReader struct {
-	active, maxActive *atomic.Int32
-	release           chan struct{}
-	started, sent     bool
-}
-
-func (br *blockingReader) Read(p []byte) (int, error) {
-	if !br.started {
-		br.started = true
-		cur := br.active.Add(1)
-		for prev := br.maxActive.Load(); cur > prev && !br.maxActive.CompareAndSwap(prev, cur); prev = br.maxActive.Load() {
-		}
-	}
-	<-br.release
-	if br.sent {
-		br.active.Add(-1)
-		return 0, io.EOF
-	}
-	br.sent = true
-	return copy(p, `{}`), nil
-}
-
-// TestQA18_LargeUnauthenticatedBodyConcurrencyLimit reproduce el fallo #18 (C10).
-func TestQA18_LargeUnauthenticatedBodyConcurrencyLimit(t *testing.T) {
-	t.Parallel()
-	_, nodes, _ := newTestClusterNodes(t, "n1")
-	n1 := nodes[0]
-
-	const total = 6
-	var active atomic.Int32
-	var maxActive atomic.Int32
-	release := make(chan struct{})
-	var wg sync.WaitGroup
-
-	for range total {
-		req := httptest.NewRequest(http.MethodPost, "https://n1/sync", &blockingReader{active: &active, maxActive: &maxActive, release: release})
-		req.ContentLength = -1 // longitud desconocida (C10)
-		wg.Go(func() { n1.cl.ServeHTTP(httptest.NewRecorder(), req) })
-	}
-
-	// Dar un instante para que todas las goroutines lleguen al semáforo/Read.
-	time.Sleep(100 * time.Millisecond)
-	if got := active.Load(); got != 4 {
-		close(release)
-		wg.Wait()
-		t.Fatalf("QA#18: esperaba exactamente 4 lectores activos en paralelo, obtuve %d", got)
-	}
-	close(release)
-	wg.Wait()
-
-	if maxActive.Load() > 4 {
-		t.Fatalf("QA#18: se leyeron %d cuerpos grandes/desconocidos a la vez (máximo 4 según C10)", maxActive.Load())
 	}
 }
