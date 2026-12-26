@@ -713,3 +713,14 @@ func (n *testNode) newConflict(name string) string {
 }
 
 func jsonText(v any) string { return string(must(json.Marshal(v))) }
+
+// joinNode une otro nodo real a través de su asistente y entra en él.
+func joinNode(t *testing.T, inviter *testNode, id string) *testNode {
+	t.Helper()
+	n := startUnconfigured(t, id, onNetwork(inviter.net))
+	invite := inviter.invite(id)
+	n.addSecrets(invite)
+	n.do("POST", "/api/setup", object{"code": n.setup.CurrentCode(), "mode": "join", "invite": invite}).want(http.StatusOK)
+	n.login()
+	return n
+}
