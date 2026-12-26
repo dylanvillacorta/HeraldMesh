@@ -46,10 +46,11 @@ func TestPanelFiles(t *testing.T) {
 		{"/assets/letra-D1wrgTda.woff2", 200, immutable, "font/woff2", "wOF2"},
 		{"/assets/sin-huella.js", 200, revalidate, "text/javascript; charset=utf-8", "1"},
 		{"/assets/dato.raro", 200, revalidate, "application/octet-stream", "1"},
-		// Un recurso que ya no existe es 404: con index.html, el navegador lo guardaría como script.
-		{"/assets/index-VIEJO123.js", 404, never, "text/plain; charset=utf-8", "No encontrado"},
-		{"/assets/", 404, never, "text/plain; charset=utf-8", "No encontrado"},
-		{"/assets", 404, never, "text/plain; charset=utf-8", "No encontrado"},
+		// contratos.md 2: sin archivo siempre es index.html, también en la carpeta de recursos; sin
+		// caché, para que no quede guardado con el nombre de un script de otra versión.
+		{"/assets/index-VIEJO123.js", 200, never, "text/html; charset=utf-8", index},
+		{"/assets/", 200, never, "text/html; charset=utf-8", index},
+		{"/assets", 200, never, "text/html; charset=utf-8", index},
 		// Ni archivos ocultos ni salir de la carpeta.
 		{"/.gitkeep", 200, never, "text/html; charset=utf-8", index},
 		{"/../panel_test.go", 200, never, "text/html; charset=utf-8", index},

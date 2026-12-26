@@ -37,8 +37,7 @@ var contentTypes = map[string]string{
 }
 
 // panel sirve los archivos compilados del panel. Una ruta sin archivo devuelve
-// index.html, salvo en la carpeta de recursos: ahí, un HTML con código 200
-// ocultaría que la versión cambió y se guardaría como si fuera un script.
+// index.html (contratos.md 2).
 type panel struct {
 	files fs.FS
 }
@@ -56,13 +55,6 @@ func (p *panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if data, ok := p.read(name); ok {
 		p.serve(w, r, name, data)
-		return
-	}
-	if name == panelAssetsDir || strings.HasPrefix(name, panelAssetsDir+"/") {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = io.WriteString(w, "No encontrado")
 		return
 	}
 	data, ok := p.read(panelIndex)
