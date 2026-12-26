@@ -9,7 +9,7 @@ README.md
 docs
 deploy
 scripts
-# test/fakes/Dockerfile (aceptación y laboratorio) se construye con este mismo contexto.
+# test/fakes/Dockerfile (aceptaciÃ³n y laboratorio) se construye con este mismo contexto.
 test/*
 !test/fakes
 dist
