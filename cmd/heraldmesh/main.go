@@ -1,3 +1,4 @@
+// Command heraldmesh arranca un nodo, comprueba su salud o imprime la versión (contratos.md 5).
 package main
 
 import (
@@ -6,184 +7,118 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
-	"path"
-	"strings"
 	"syscall"
 	"time"
 
+	"github.com/dylanvillacorta/heraldmesh/internal/app"
 	"github.com/dylanvillacorta/heraldmesh/web"
 )
 
+// version la fija la compilación con -ldflags "-X main.version=…".
 var version = "dev"
+
+const (
+	usage         = "uso: heraldmesh [serve|health|version]"
+	healthTimeout = 5 * time.Second
+)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	// Tras la primera señal se restaura el comportamiento normal: una segunda termina el proceso sin
+	// esperar al apagado ordenado.
+	context.AfterFunc(ctx, stop)
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr, logger); err != nil {
-		logger.Error("error fatal", "error", err.Error())
+	err := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+	case err != nil:
+		newLogger(os.Stdout).Error("error fatal", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, args []string, stdout, stderr io.Writer, logger *slog.Logger) error {
-	if len(args) == 0 {
-		return runServe(ctx, nil, stderr, logger)
-	}
+// newLogger crea el registro de G1: JSON por la salida estándar.
+func newLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
 
-	switch args[0] {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	command := "serve"
+	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
+		command, args = args[0], args[1:]
+	}
+	switch command {
 	case "serve":
-		return runServe(ctx, args[1:], stderr, logger)
+		return runServe(ctx, args, stdout, stderr)
 	case "health":
-		return runHealth(ctx, args[1:], stderr)
+		return runHealth(ctx, args, stderr)
 	case "version":
 		_, err := fmt.Fprintln(stdout, version)
 		return err
 	default:
-		return fmt.Errorf("subcomando desconocido: %s (uso: heraldmesh [serve|health|version])", args[0])
+		return fmt.Errorf("subcomando desconocido: %s (%s)", command, usage)
 	}
 }
 
-func runServe(ctx context.Context, args []string, stderr io.Writer, logger *slog.Logger) error {
-	fsFlags := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fsFlags.SetOutput(stderr)
-	publicAddr := fsFlags.String("public", ":8080", "dirección del servidor público")
-	adminAddr := fsFlags.String("admin", "127.0.0.1:8081", "dirección del servidor privado")
-	dataDir := fsFlags.String("data", "./data", "directorio de datos")
-	if err := fsFlags.Parse(args); err != nil {
-		return fmt.Errorf("argumentos inválidos para serve: %w", err)
+func parseFlags(flags *flag.FlagSet, args []string, stderr io.Writer) error {
+	flags.SetOutput(stderr)
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("argumentos inválidos para %s: %w", flags.Name(), err)
 	}
-
-	publicSrv := &http.Server{
-		Addr:              *publicAddr,
-		Handler:           newPublicHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	if flags.NArg() > 0 {
+		return fmt.Errorf("argumento inesperado para %s: %s", flags.Name(), flags.Arg(0))
 	}
-	adminSrv := &http.Server{
-		Addr:              *adminAddr,
-		Handler:           newAdminHandler(web.DistFS()),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	errCh := make(chan error, 2)
-	go func() {
-		logger.Info("servidor público iniciado", "addr", *publicAddr, "data", *dataDir)
-		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("servidor público: %w", err)
-		}
-	}()
-	go func() {
-		logger.Info("servidor privado iniciado", "addr", *adminAddr)
-		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("servidor privado: %w", err)
-		}
-	}()
-
-	var serveErr error
-	select {
-	case <-ctx.Done():
-		logger.Info("apagado ordenado iniciado")
-	case err := <-errCh:
-		serveErr = err
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	var shutdownErrs []error
-	if err := publicSrv.Shutdown(shutdownCtx); err != nil {
-		shutdownErrs = append(shutdownErrs, fmt.Errorf("cerrar servidor público: %w", err))
-	}
-	if err := adminSrv.Shutdown(shutdownCtx); err != nil {
-		shutdownErrs = append(shutdownErrs, fmt.Errorf("cerrar servidor privado: %w", err))
-	}
-
-	if serveErr != nil {
-		return serveErr
-	}
-	if len(shutdownErrs) > 0 {
-		return errors.Join(shutdownErrs...)
-	}
-	logger.Info("apagado completado")
 	return nil
+}
+
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	public := flags.String("public", ":8080", "dirección del servidor público")
+	admin := flags.String("admin", "127.0.0.1:8081", "dirección del servidor privado") // P9
+	data := flags.String("data", "./data", "carpeta de datos")
+	if err := parseFlags(flags, args, stderr); err != nil {
+		return err
+	}
+
+	logger := newLogger(stdout)
+	logger.Info("heraldmesh", "version", version, "data", *data)
+	node, err := app.New(app.Options{
+		DataDir:    *data,
+		PublicAddr: *public,
+		AdminAddr:  *admin,
+		Panel:      web.DistFS(),
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+	return node.Run(ctx)
 }
 
 func runHealth(ctx context.Context, args []string, stderr io.Writer) error {
-	fsFlags := flag.NewFlagSet("health", flag.ContinueOnError)
-	fsFlags.SetOutput(stderr)
-	url := fsFlags.String("url", "http://127.0.0.1:8080/health", "URL de comprobación de salud")
-	if err := fsFlags.Parse(args); err != nil {
-		return fmt.Errorf("argumentos inválidos para health: %w", err)
+	flags := flag.NewFlagSet("health", flag.ContinueOnError)
+	url := flags.String("url", "http://127.0.0.1:8080/health", "URL de comprobación de salud")
+	if err := parseFlags(flags, args, stderr); err != nil {
+		return err
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, healthTimeout)
 	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, *url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *url, nil)
 	if err != nil {
 		return fmt.Errorf("crear petición de salud: %w", err)
 	}
-
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("consultar salud en %s: %w", *url, err)
+		return fmt.Errorf("consultar la salud: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("salud devolvió estado HTTP %d", resp.StatusCode)
+		return fmt.Errorf("la salud respondió %d", resp.StatusCode)
 	}
 	return nil
-}
-
-func newPublicHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "ok")
-	})
-	// Cualquier otra ruta del puerto público responde 404 sin cuerpo.
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	})
-	return mux
-}
-
-func newAdminHandler(dist fs.FS) http.Handler {
-	fileServer := http.FileServer(http.FS(dist))
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if _, err := fs.Stat(dist, "index.html"); err != nil {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "El panel no está compilado.")
-			return
-		}
-
-		cleanPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-		if cleanPath != "" {
-			if info, err := fs.Stat(dist, cleanPath); err == nil && !info.IsDir() {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-
-		indexBytes, err := fs.ReadFile(dist, "index.html")
-		if err != nil {
-			http.Error(w, "No se pudo leer index.html del panel", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(indexBytes)
-	})
-	return mux
 }
