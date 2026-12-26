@@ -1,0 +1,296 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/dylanvillacorta/heraldmesh/internal/model"
+)
+
+// LoadPendingMessages carga todos los mensajes que tengan al menos una entrega
+// pendiente, con su payload descifrado (L11).
+func (s *Store) LoadPendingMessages() ([]model.Message, error) {
+	rows, err := s.db.Query(`
+SELECT DISTINCT m.id, m.token_id, m.idempotency_key, m.body_hash, m.payload_enc, m.category,
+       m.owner, m.turn, m.lease_until, m.created_at, m.expires_at
+FROM messages m
+JOIN deliveries d ON d.message_id = m.id
+WHERE d.status = 'pending'
+ORDER BY m.created_at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("cargar mensajes pendientes: %w", err)
+	}
+	defer rows.Close()
+
+	var msgs []model.Message
+	for rows.Next() {
+		var m model.Message
+		var payloadEnc string
+		if err := rows.Scan(&m.ID, &m.TokenID, &m.IdempotencyKey, &m.BodyHash, &payloadEnc,
+			&m.Category, &m.Owner, &m.Turn, &m.LeaseUntil, &m.CreatedAt, &m.ExpiresAt); err != nil {
+			return nil, fmt.Errorf("leer mensaje pendiente: %w", err)
+		}
+		p, err := s.decryptPayload(m.ID, payloadEnc)
+		if err != nil {
+			return nil, fmt.Errorf("descifrar mensaje pendiente %s: %w", m.ID, err)
+		}
+		m.Title = p.Title
+		m.Message = p.Message
+		m.Category = p.Category
+		msgs = append(msgs, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterar mensajes pendientes: %w", err)
+	}
+
+	for i := range msgs {
+		dels, err := s.loadDeliveries(msgs[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		msgs[i].Deliveries = dels
+	}
+	return msgs, nil
+}
+
+// LoadRecentMessageKeys carga las claves y estados de los mensajes creados desde
+// since (por ejemplo, últimas 24 horas) para idempotencia tras un reinicio (L11).
+func (s *Store) LoadRecentMessageKeys(since time.Time) ([]MessageKeySummary, error) {
+	sinceStr := model.FormatTime(since)
+	rows, err := s.db.Query(`
+SELECT id, token_id, idempotency_key, body_hash, created_at, expires_at, owner, turn
+FROM messages
+WHERE created_at >= ?
+ORDER BY created_at DESC`, sinceStr)
+	if err != nil {
+		return nil, fmt.Errorf("cargar claves recientes de mensajes: %w", err)
+	}
+	defer rows.Close()
+
+	var out []MessageKeySummary
+	for rows.Next() {
+		var k MessageKeySummary
+		if err := rows.Scan(&k.ID, &k.TokenID, &k.IdempotencyKey, &k.BodyHash,
+			&k.CreatedAt, &k.ExpiresAt, &k.Owner, &k.Turn); err != nil {
+			return nil, fmt.Errorf("leer clave reciente: %w", err)
+		}
+		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterar claves recientes: %w", err)
+	}
+
+	for i := range out {
+		dels, err := s.loadDeliveries(out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Deliveries = dels
+	}
+	return out, nil
+}
+
+// GetMessage lee un mensaje completo (descifrando su contenido) y sus entregas.
+func (s *Store) GetMessage(id string) (model.Message, bool, error) {
+	var m model.Message
+	var payloadEnc string
+	err := s.db.QueryRow(`
+SELECT id, token_id, idempotency_key, body_hash, payload_enc, category,
+       owner, turn, lease_until, created_at, expires_at
+FROM messages WHERE id = ?`, id).Scan(
+		&m.ID, &m.TokenID, &m.IdempotencyKey, &m.BodyHash, &payloadEnc,
+		&m.Category, &m.Owner, &m.Turn, &m.LeaseUntil, &m.CreatedAt, &m.ExpiresAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Message{}, false, nil
+	}
+	if err != nil {
+		return model.Message{}, false, fmt.Errorf("leer mensaje %s: %w", id, err)
+	}
+	p, err := s.decryptPayload(m.ID, payloadEnc)
+	if err != nil {
+		return model.Message{}, false, fmt.Errorf("descifrar mensaje %s: %w", id, err)
+	}
+	m.Title = p.Title
+	m.Message = p.Message
+	m.Category = p.Category
+
+	dels, err := s.loadDeliveries(m.ID)
+	if err != nil {
+		return model.Message{}, false, err
+	}
+	m.Deliveries = dels
+	return m, true, nil
+}
+
+func (s *Store) loadDeliveries(messageID string) ([]model.Delivery, error) {
+	out := []model.Delivery{}
+	err := s.queryRows(`
+SELECT destination_id, status, attempts, next_at, last_error, tried_by, updated_at
+FROM deliveries WHERE message_id = ? ORDER BY destination_id ASC`, func(r *sql.Rows) error {
+		var d model.Delivery
+		var statusStr, triedJSON string
+		var lastErr sql.NullString
+		if err := r.Scan(&d.DestinationID, &statusStr, &d.Attempts, &d.NextAt, &lastErr, &triedJSON, &d.UpdatedAt); err != nil {
+			return err
+		}
+		d.Status = model.DeliveryStatus(statusStr)
+		if lastErr.Valid {
+			le := lastErr.String
+			d.LastError = &le
+		}
+		_ = json.Unmarshal([]byte(triedJSON), &d.TriedBy)
+		if d.TriedBy == nil {
+			d.TriedBy = []string{}
+		}
+		out = append(out, d)
+		return nil
+	}, messageID)
+	if err != nil {
+		return nil, fmt.Errorf("cargar entregas de %s: %w", messageID, err)
+	}
+	return out, nil
+}
+
+// ListMessages devuelve una página del historial ordenada del más nuevo al más
+// viejo con filtros opcionales (contratos.md 2.5). El cursor next es el ID del
+// último mensaje cuando hay más páginas.
+func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	var conds []string
+	var args []any
+
+	if filter.ClientID != "" {
+		conds = append(conds, `m.token_id IN (SELECT id FROM tokens WHERE client_id = ?)`)
+		args = append(args, filter.ClientID)
+	}
+	if filter.DestinationID != "" {
+		conds = append(conds, `EXISTS (SELECT 1 FROM deliveries d2 WHERE d2.message_id = m.id AND d2.destination_id = ?)`)
+		args = append(args, filter.DestinationID)
+	}
+	if filter.Category != "" {
+		conds = append(conds, `m.category = ?`)
+		args = append(args, filter.Category)
+	}
+	if filter.Before != "" {
+		// Cursor por created_at|id o solo ID.
+		var beforeTime, beforeID string
+		if sep := strings.IndexByte(filter.Before, '|'); sep > 0 {
+			beforeTime = filter.Before[:sep]
+			beforeID = filter.Before[sep+1:]
+		} else {
+			if err := s.db.QueryRow(`SELECT created_at FROM messages WHERE id = ?`, filter.Before).Scan(&beforeTime); err == nil {
+				beforeID = filter.Before
+			} else {
+				beforeTime = filter.Before
+				beforeID = ""
+			}
+		}
+		if beforeID != "" {
+			conds = append(conds, `(m.created_at < ? OR (m.created_at = ? AND m.id < ?))`)
+			args = append(args, beforeTime, beforeTime, beforeID)
+		} else {
+			conds = append(conds, `m.created_at < ?`)
+			args = append(args, beforeTime)
+		}
+	}
+
+	query := `SELECT m.id, m.token_id, m.payload_enc, m.category, m.owner, m.turn, m.created_at, m.expires_at FROM messages m`
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	query += ` ORDER BY m.created_at DESC, m.id DESC`
+
+	// Si hay filtro de status, se evalúa en memoria sobre las entregas para mantener consistencia exacta con Message.Status().
+	fetchLimit := limit + 1
+	if filter.Status != "" {
+		fetchLimit = (limit + 1) * 5
+		if fetchLimit < 200 {
+			fetchLimit = 200
+		}
+	}
+	query += ` LIMIT ?`
+	args = append(args, fetchLimit)
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listar mensajes: %w", err)
+	}
+	defer rows.Close()
+
+	items := []MessageListItem{}
+	for rows.Next() {
+		var it MessageListItem
+		var payloadEnc string
+		if err := rows.Scan(&it.ID, &it.TokenID, &payloadEnc, &it.Category, &it.Owner, &it.Turn, &it.CreatedAt, &it.ExpiresAt); err != nil {
+			return nil, nil, fmt.Errorf("leer fila de historial: %w", err)
+		}
+		p, err := s.decryptPayload(it.ID, payloadEnc)
+		if err != nil {
+			return nil, nil, fmt.Errorf("descifrar título de %s: %w", it.ID, err)
+		}
+		it.Title = p.Title
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterar historial: %w", err)
+	}
+
+	filtered := make([]MessageListItem, 0, min(len(items), limit+1))
+	for i := range items {
+		dels, err := s.loadDeliveries(items[i].ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		items[i].Deliveries = dels
+		m := model.Message{Deliveries: dels}
+		st := string(m.Status())
+		items[i].Status = st
+		if filter.Status != "" && st != filter.Status {
+			continue
+		}
+		filtered = append(filtered, items[i])
+		if len(filtered) > limit {
+			break
+		}
+	}
+
+	var next *string
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+		last := filtered[len(filtered)-1]
+		cur := last.CreatedAt + "|" + last.ID
+		next = &cur
+	}
+	return filtered, next, nil
+}
+
+// PurgeMessages elimina los mensajes terminados (sin entregas pendientes) cuya
+// fecha created_at sea anterior a cutoff (S5).
+func (s *Store) PurgeMessages(cutoff time.Time) (int64, error) {
+	if s.IsReadOnly() {
+		return 0, ErrReadOnly
+	}
+	cutoffStr := model.FormatTime(cutoff)
+	res, err := s.db.Exec(`
+DELETE FROM messages
+WHERE created_at < ?
+  AND NOT EXISTS (
+    SELECT 1 FROM deliveries d WHERE d.message_id = messages.id AND d.status = 'pending'
+  )`, cutoffStr)
+	if err != nil {
+		return 0, fmt.Errorf("purgar historial: %w", err)
+	}
+	return res.RowsAffected()
+}
