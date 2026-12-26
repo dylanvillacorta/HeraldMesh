@@ -292,8 +292,14 @@ func (s *Snapshot) EnabledNodesCircular(fromNodeID string) []NodeView {
 	}
 	out := make([]NodeView, 0, n)
 	if start == -1 {
-		for _, nv := range s.sortedNodes {
-			out = append(out, cloneNodeView(nv))
+		// Un dueño deshabilitado o retirado no está en la lista, pero el orden sigue
+		// siendo circular desde su sitio (L5, N16).
+		first := 0
+		for first < n && s.sortedNodes[first].Record.ID < fromNodeID {
+			first++
+		}
+		for i := range n {
+			out = append(out, cloneNodeView(s.sortedNodes[(first+i)%n]))
 		}
 		return out
 	}

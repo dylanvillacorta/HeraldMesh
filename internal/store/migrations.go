@@ -7,7 +7,14 @@ import (
 )
 
 // LatestSchemaVersion es la última versión de esquema soportada por este binario.
-const LatestSchemaVersion = 1
+const LatestSchemaVersion = 2
+
+// deliveryTurnVersion es la versión que añadió deliveries.turn. Una base anterior
+// abierta en solo lectura (S3) no se puede migrar: se usa el turno del mensaje.
+const (
+	deliveryTurnVersion = 2
+	messageTurnSQL      = "COALESCE((SELECT m.turn FROM messages m WHERE m.id = deliveries.message_id), 0)"
+)
 
 // ErrFutureSchema indica que la base de datos tiene una versión de esquema más
 // nueva que la soportada por el binario (S4).
@@ -166,6 +173,14 @@ CREATE TABLE IF NOT EXISTS conflicts (
 	discarded_json TEXT NOT NULL,
 	detected_at TEXT NOT NULL
 );
+`,
+	},
+	{
+		version: 2,
+		name:    "turno por entrega",
+		sql: `
+ALTER TABLE deliveries ADD COLUMN turn INTEGER NOT NULL DEFAULT 0;
+UPDATE deliveries SET turn = COALESCE((SELECT m.turn FROM messages m WHERE m.id = deliveries.message_id), 0);
 `,
 	},
 }
