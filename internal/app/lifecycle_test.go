@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -295,45 +294,86 @@ func TestBusyPort(t *testing.T) {
 	}
 }
 
-// S3: si la carpeta no se puede escribir, el nodo envía mensajes, no admite cambios y lo avisa.
+// S3: si la carpeta no se puede escribir, el nodo envía mensajes, no admite cambios y lo avisa. Tras un
+// corte, conserva además lo último que se guardó, que sigue en el archivo -wal.
 func TestDegradedStart(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("hace falta un usuario al que los permisos le impidan escribir")
+	if os.Geteuid() == 0 {
+		t.Skip("a root no le afectan los permisos")
 	}
 	t.Parallel()
-	n := newTestNode(t).start()
-	n.create("alfa")
-	c := n.configure()
-	n.stop()
+	source := newTestNode(t).start()
+	source.create("alfa")
+	c := source.configure()
+	crashed := t.TempDir()
+	copyOpenFiles(t, source.dir, crashed) // con el nodo en marcha, como los dejaría un corte
+	source.stop()
+	clean := t.TempDir()
+	copyOpenFiles(t, source.dir, clean)
+	if fi, err := os.Stat(filepath.Join(crashed, store.DBFileName+"-wal")); err != nil || fi.Size() == 0 {
+		t.Fatalf("la copia del corte no tiene -wal: %v", err)
+	}
 
+	for name, dir := range map[string]string{"tras un corte": crashed, "tras un cierre limpio": clean} {
+		t.Run(name, func(t *testing.T) {
+			setReadOnly(t, dir)
+			n := newTestNode(t, func(o *Options) { o.DataDir = dir }).start()
+			if !n.app.Runtime().Store.IsReadOnly() {
+				t.Fatal("la base no quedó en solo lectura")
+			}
+			if !n.app.Runtime().Cluster.Status().Disk.ReadOnly {
+				t.Error("el estado del clúster no avisa")
+			}
+			if !strings.Contains(n.logs.String(), "modo degradado") {
+				t.Error("falta el aviso en el registro")
+			}
+			wantStatus(t, n.notify(c.secret, unique("k"), "degradado"), 200, "sent")
+			_, err := n.app.Runtime().State.PutLocal(model.KindClient, mustID(t, model.KindClient), model.ClientData{Name: "x", Enabled: true}, false)
+			if err == nil {
+				t.Error("se aceptó un cambio de configuración")
+			}
+			n.stop()
+		})
+	}
+}
+
+func copyOpenFiles(t *testing.T, from, to string) {
+	t.Helper()
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		raw, err := os.ReadFile(filepath.Join(from, e.Name()))
+		if err != nil {
+			if strings.HasSuffix(e.Name(), "-shm") {
+				continue // Windows lo tiene bloqueado; SQLite lo reconstruye a partir del -wal
+			}
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(to, e.Name()), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func setReadOnly(t *testing.T, dir string) {
+	t.Helper()
 	setMode := func(dirMode, fileMode os.FileMode) {
-		entries, err := os.ReadDir(n.dir)
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, e := range entries {
-			if err := os.Chmod(filepath.Join(n.dir, e.Name()), fileMode); err != nil {
+			if err := os.Chmod(filepath.Join(dir, e.Name()), fileMode); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.Chmod(n.dir, dirMode); err != nil {
+		if err := os.Chmod(dir, dirMode); err != nil {
 			t.Fatal(err)
 		}
 	}
 	setMode(0o500, 0o400)
 	t.Cleanup(func() { setMode(0o700, 0o600) })
-	n.start()
-	if !n.app.Runtime().Store.IsReadOnly() {
-		t.Fatal("la base no quedó en solo lectura")
-	}
-	if !strings.Contains(n.logs.String(), "modo degradado") {
-		t.Error("falta el aviso en el registro")
-	}
-	wantStatus(t, n.notify(c.secret, unique("k"), "degradado"), 200, "sent")
-	if _, err := n.app.Runtime().State.PutLocal(model.KindClient, mustID(t, model.KindClient), model.ClientData{Name: "x", Enabled: true}, false); err == nil {
-		t.Error("se aceptó un cambio de configuración")
-	}
-	n.stop()
 }
 
 func mustID(t *testing.T, kind model.Kind) string {

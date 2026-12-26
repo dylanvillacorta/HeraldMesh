@@ -63,10 +63,11 @@ func (a *App) loadConfigured() (setup.ConfiguredNode, error) {
 	}
 
 	st, err := store.Open(store.Options{
-		Path:    filepath.Join(a.opts.DataDir, store.DBFileName),
-		Keyring: kr,
-		Logger:  a.logger,
-		Now:     a.now,
+		Path:     filepath.Join(a.opts.DataDir, store.DBFileName),
+		Keyring:  kr,
+		Logger:   a.logger,
+		Now:      a.now,
+		ReadOnly: a.mustOpenReadOnly(),
 	})
 	if errors.Is(err, store.ErrFutureSchema) {
 		return none, fmt.Errorf("%w. Arranque esta carpeta de datos con la versión de HeraldMesh que la creó o con una posterior", err)
