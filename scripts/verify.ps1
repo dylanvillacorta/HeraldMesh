@@ -326,6 +326,28 @@ $workerJob = Start-Job -Name 'worker' -ArgumentList $RepoRoot, (Join-Path $LogsD
     }
   }
 
+  # El paso de Go corre en un contenedor sin node y omite esta prueba; aquí se ejecuta de verdad.
+  if ($status -eq 'ok') {
+    $lines.Add('=== test/acceptance: arranque del Worker ===')
+    Push-Location $root
+    try {
+      $global:LASTEXITCODE = 0
+      $out = & go test -count=1 -timeout 120s -v -run '^TestStartWorkerProcessWithSpaces$' ./test/acceptance 2>&1
+      $code = $LASTEXITCODE
+      foreach ($item in $out) { $lines.Add(($item.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '')) }
+      if ($code -ne 0 -or -not ($out -match '--- PASS: TestStartWorkerProcessWithSpaces')) {
+        $status = 'failed'
+        $errMsg = "La prueba de arranque del Worker no se ejecutó correctamente (código $code)"
+      }
+    } catch {
+      $status = 'failed'
+      $errMsg = $_.Exception.Message
+      $lines.Add($errMsg)
+    } finally {
+      Pop-Location
+    }
+  }
+
   [System.IO.File]::WriteAllText($logFile, ($lines -join "`n") + "`n", $utf8)
   $sw.Stop()
   [PSCustomObject]@{
