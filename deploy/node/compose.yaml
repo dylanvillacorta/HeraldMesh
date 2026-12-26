@@ -1,0 +1,35 @@
+services:
+  heraldmesh:
+    image: ghcr.io/dylanvillacorta/heraldmesh:v0.0.1
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - data:/data
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # L12: el apagado ordenado cabe en 25 segundos; se deja margen de 5 segundos.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    command: tunnel --config /etc/cloudflared/config.yml run
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      heraldmesh:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  data:
