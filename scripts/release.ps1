@@ -86,6 +86,7 @@ Write-Host 'Lanzando en paralelo: imagen multiarquitectura, binarios tar.gz y pa
 $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version, $created, $revision -ScriptBlock {
   param($root, $tag, $ver, $createdAt, $rev)
   $ErrorActionPreference = 'Continue'
+  try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { Write-Verbose 'sin consola' }
   Push-Location $root
   try {
     $global:LASTEXITCODE = 0
@@ -99,7 +100,7 @@ $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version
       . 2>&1
     $code = $LASTEXITCODE
     if ($code -ne 0) {
-      throw "docker buildx build falló (código $code):`n$($out -join "`n")"
+      throw "docker buildx build falló (código $code):`n$(($out | ForEach-Object { $_.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '' }) -join "`n")"
     }
   } finally {
     Pop-Location
@@ -111,6 +112,7 @@ $imageJob = Start-Job -Name 'image' -ArgumentList $RepoRoot, $ImageTag, $Version
 $binsJob = Start-Job -Name 'binaries' -ArgumentList $RepoRoot, $DistDir, $Version, $GoAlpineImage -ScriptBlock {
   param($root, $dist, $ver, $goImg)
   $ErrorActionPreference = 'Continue'
+  try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { Write-Verbose 'sin consola' }
   $mountRoot = $root -replace '\\', '/'
   $mountDist = $dist -replace '\\', '/'
   $modVol = 'heraldmesh-verify-gomod'
@@ -157,7 +159,7 @@ done
     sh -c "echo $b64 | base64 -d | sh" 2>&1
   $code = $LASTEXITCODE
   if ($code -ne 0) {
-    throw "Error al compilar binarios tar.gz (código $code):`n$($out -join "`n")"
+    throw "Error al compilar binarios tar.gz (código $code):`n$(($out | ForEach-Object { $_.ToString() -replace '^System\.Management\.Automation\.RemoteException$', '' }) -join "`n")"
   }
   return "Binarios generados: heraldmesh-$ver-linux-amd64.tar.gz, heraldmesh-$ver-linux-arm64.tar.gz"
 }

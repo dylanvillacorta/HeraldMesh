@@ -28,6 +28,9 @@ $DistDir = Join-Path $RepoRoot 'dist'
 $LogsDir = Join-Path $DistDir 'verificacion'
 $ReportPath = Join-Path $DistDir 'verificacion.json'
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+# docker, go y node escriben UTF-8; sin esto PowerShell 5.1 estropea las tildes en los registros.
+$savedEncoding = [Console]::OutputEncoding
+try { [Console]::OutputEncoding = $Utf8NoBom } catch { Write-Verbose 'sin consola' }
 
 New-Item -ItemType Directory -Force -Path $LogsDir | Out-Null
 # Un corte a mitad no puede dejar el informe correcto de una ejecución anterior.
@@ -70,6 +73,7 @@ function Write-SummaryAndExit {
     Write-Host ("  [{0}] {1} ({2}s){3}" -f $tag, $r.name, $r.duration_seconds, $detail)
   }
   Write-Host "Informe: $ReportPath"
+  try { [Console]::OutputEncoding = $savedEncoding } catch { Write-Verbose 'sin consola' }
   if ($hasFailure) { exit 1 }
   exit 0
 }

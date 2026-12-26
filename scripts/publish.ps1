@@ -465,7 +465,7 @@ if ($null -ne $pr) {
 
   # Consultar runs y jobs; cualquier fallo de API bloquea (nunca se salta con -SinCI).
   if ($repoSlug) {
-    $runsRes = Invoke-Native -Command 'gh' -Arguments @('api', '--method', 'GET', "repos/$repoSlug/actions/runs", '-f', "head_sha=$prHeadOid", '-f', 'per_page=100')
+    $runsRes = Invoke-Native -Command 'gh' -Arguments @('api', '--method', 'GET', "repos/$repoSlug/actions/runs", '-f', "head_sha=$head", '-f', 'per_page=100')
     $ciQueryFailed = $false
     $realFailures = New-Object System.Collections.Generic.List[string]
     $inProgress = New-Object System.Collections.Generic.List[string]
@@ -497,7 +497,7 @@ if ($null -ne $pr) {
             $jobName = [string](Get-PropValue -Obj $job -Name 'name')
             $jobStatus = [string](Get-PropValue -Obj $job -Name 'status')
             $jobConclusion = [string](Get-PropValue -Obj $job -Name 'conclusion')
-            $jobSteps = ConvertTo-ItemArray (Get-PropValue -Obj $job -Name 'steps')
+            $jobSteps = @(ConvertTo-ItemArray (Get-PropValue -Obj $job -Name 'steps'))
             $stepCount = $jobSteps.Count
 
             if ($jobStatus -ne '' -and $jobStatus -ne 'completed') {
