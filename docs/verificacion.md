@@ -95,3 +95,19 @@ Hace en el equipo lo mismo que los cuatro trabajos del CI, para poder publicar a
 `scripts/publish.ps1` exige que los checks del PR estén en verde. Si GitHub no pudo ejecutarlos, solo continúa con el
 parámetro `-SinCI`, que además exige un `dist/verificacion.json` completo, correcto y del mismo commit que se publica. Un
 check que se ejecutó y falló nunca se puede saltar.
+
+## 6. Construir y publicar (`scripts/release.ps1` y `scripts/publish.ps1`)
+
+- **Un solo commit.** `release.ps1` exige un árbol de Git limpio y anota el commit en `dist/release.json` y en la etiqueta
+  `org.opencontainers.image.revision` de la imagen. `publish.ps1` solo publica si ese commit, el de la imagen, el de la
+  verificación y la cabeza del PR son el mismo; fusiona exigiendo esa misma cabeza y pone el tag en el commit de fusión
+  del PR, no en lo que haya en `main` en ese momento.
+- **Artefactos completos.** `SHA256SUMS` contiene exactamente los artefactos esperados, ni uno más ni uno menos, y todas
+  las sumas coinciden.
+- **Notas.** Salen de `docs/notas/<versión>.md`, que forma parte del commit publicado. El título del PR es el asunto de la
+  fusión y su resumen va en el tag.
+- **Sin aprobación no escribe nada.** Sin `-Aprobado` solo comprueba y enseña lo que haría. No pide datos a mitad de la
+  ejecución: todo lo que pueda fallar por permisos o sesión se comprueba antes de la primera escritura.
+- **Reanudable.** Tras un corte se puede repetir: cada paso comprueba si ya está hecho, y si lo hecho no coincide con lo
+  aprobado, se detiene.
+- **Vuelta a `develop`.** Se hace en el worktree que tenga `develop`, con la guardia de Git, no en el del release.
