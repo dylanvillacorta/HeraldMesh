@@ -66,7 +66,8 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
   otro. El cliente no sigue redirecciones. Quien no tiene la clave no puede agotar la memoria ni las conexiones:
   todos los cuerpos de `/sync` que se están leyendo comparten un máximo de 32 MB, contado por lo que de verdad se ha
   recibido y no por lo declarado; todo cuerpo, también el pequeño, debe llegar a un ritmo mínimo; y una conexión que
-  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta.
+  aún espera su cuerpo se puede cerrar para atender a otra. Una petición con el cuerpo completo nunca se corta. El
+  puerto público admite 512 conexiones a la vez.
 
 ## 3. Unión y retiro de nodos
 
@@ -265,14 +266,16 @@ los prompts, las pruebas y la revisión. Las formas exactas de los JSON están e
 
 - **S9. Consumo.** El servicio cabe en un servidor pequeño: en reposo no pasa de unas decenas de MB, también tras el
   asistente, un inicio de sesión o un pico de carga, porque devuelve al sistema la memoria que ya no usa; y con todas
-  las colas llenas se queda por debajo del límite que fija `compose.yaml`. Los registros de los contenedores rotan y
+  las colas llenas se queda por debajo del límite que fija `compose.yaml` (384 MB). El reposo crece con los mensajes de
+  las últimas 24 horas, por los resúmenes de M14. `compose.yaml` también limita los búferes de red del contenedor, que
+  cuentan en ese límite; supone que quien se conecta es `cloudflared`, en la misma máquina. Los registros de los contenedores rotan y
   tienen tope. El espacio que libera la purga se reutiliza.
 
 ## 6. Panel y API privada
 
 - **P1. Código inicial.** Ocho caracteres sin ambiguos, en formato `XXXX-XXXX`. Se imprime en el log en cada arranque
   sin configurar, y cambia en cada arranque. Tras 10 intentos fallidos se genera otro y se imprime.
-- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; hasta 2 cálculos a la vez.
+- **P2. Contraseña.** De 12 a 128 caracteres. Argon2id con 64 MB, 3 iteraciones y 1 hilo; un cálculo a la vez.
 - **P3. Sesión.** ID aleatorio de 32 bytes; en SQLite solo su hash. Dura 12 horas y no se comparte entre nodos. Si el
   disco falla, la sesión vive en memoria. Cookie `hm_session` con `HttpOnly`, `SameSite=Strict` y `Path=/`.
 - **P4. Origen.** Todo método distinto de `GET` y `HEAD` exige la cabecera `Origin` con el mismo host y puerto que
