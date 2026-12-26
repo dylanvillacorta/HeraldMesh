@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -76,12 +80,11 @@ func newScenarioCluster(ctx context.Context, env *dockerEnv, name string) (*scen
 		return nil, err
 	}
 	if err := waitUntil(ctx, 20*time.Second, 200*time.Millisecond, "canales falsos listos", func() (bool, error) {
-		resp, err := http.Get(ctrlURL + "/health")
+		status, _, err := httpGetStatus(ctx, ctrlURL+"/health", 3*time.Second)
 		if err != nil {
 			return false, err
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK, nil
+		return status == http.StatusOK, nil
 	}); err != nil {
 		return nil, err
 	}
@@ -139,12 +142,11 @@ func (c *scenarioCluster) addNode(ctx context.Context, nodeID string, opts ...fu
 		return nil, err
 	}
 	if err := waitUntil(ctx, 25*time.Second, 250*time.Millisecond, "health de "+nodeID, func() (bool, error) {
-		resp, err := http.Get(n.publicURL + "/health")
+		status, _, err := httpGetStatus(ctx, n.publicURL+"/health", 3*time.Second)
 		if err != nil {
 			return false, err
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK, nil
+		return status == http.StatusOK, nil
 	}); err != nil {
 		return nil, err
 	}
@@ -173,9 +175,7 @@ func (c *scenarioCluster) waitSetupCode(ctx context.Context, nodeID string) (str
 		}
 		return false, nil
 	})
-	if err == nil {
-		c.secrets.add(code)
-	}
+	// P1/G2: setup_code es la única excepción permitida en logs, por eso no se agrega a secrets.
 	return code, err
 }
 
@@ -361,19 +361,22 @@ func (c *scenarioCluster) saveAllLogs(ctx context.Context, scenario string) {
 }
 
 func (c *scenarioCluster) waitHealth(ctx context.Context, nodeID string) error {
+	c.mu.Lock()
 	n := c.nodes[nodeID]
+	c.mu.Unlock()
 	if err := c.env.refreshNodePorts(ctx, n); err != nil {
 		return err
 	}
+	c.mu.Lock()
 	c.admins[nodeID] = newAPIClient(n.adminURL)
 	c.publics[nodeID] = newAPIClient(n.publicURL)
+	c.mu.Unlock()
 	return waitUntil(ctx, 25*time.Second, 250*time.Millisecond, "health tras reinicio de "+nodeID, func() (bool, error) {
-		resp, err := http.Get(n.publicURL + "/health")
+		status, _, err := httpGetStatus(ctx, n.publicURL+"/health", 3*time.Second)
 		if err != nil {
 			return false, err
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK, nil
+		return status == http.StatusOK, nil
 	})
 }
 
@@ -429,34 +432,33 @@ func startWorkerProcess(ctx context.Context, repoRoot, workerPath, nodesJSON str
 	if err != nil {
 		return "", nil, err
 	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return "", nil, fmt.Errorf("arrancar worker-runner: %w", err)
 	}
-	buf := make([]byte, 4096)
-	n, err := stdout.Read(buf)
+	br := bufio.NewReader(stdout)
+	line, err := br.ReadString('\n')
 	if err != nil {
 		_ = cmd.Process.Kill()
-		return "", nil, fmt.Errorf("leer inicio de worker-runner: %w", err)
+		_, _ = cmd.Process.Wait()
+		return "", nil, fmt.Errorf("leer inicio de worker-runner: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
-	line := strings.TrimSpace(string(buf[:n]))
-	marker := `"url":"`
-	idx := strings.Index(line, marker)
-	if idx < 0 {
+	var ready struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &ready); err != nil || ready.URL == "" {
 		_ = cmd.Process.Kill()
-		return "", nil, fmt.Errorf("salida inesperada de worker-runner: %s", line)
+		_, _ = cmd.Process.Wait()
+		return "", nil, fmt.Errorf("salida inesperada de worker-runner: %q (stderr: %s)", strings.TrimSpace(line), strings.TrimSpace(stderr.String()))
 	}
-	rest := line[idx+len(marker):]
-	end := strings.IndexByte(rest, '"')
-	if end < 0 {
-		_ = cmd.Process.Kill()
-		return "", nil, fmt.Errorf("URL inválida en worker-runner: %s", line)
-	}
-	url = rest[:end]
+	// Drena stdout en segundo plano para que el proceso hijo nunca se bloquee.
+	go func() { _, _ = io.Copy(io.Discard, br) }()
 	stop = func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
 		}
 	}
-	return url, stop, nil
+	return ready.URL, stop, nil
 }

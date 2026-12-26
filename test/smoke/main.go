@@ -45,18 +45,18 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 		results = append(results, smokeResult{Name: name, OK: true, Detail: detail})
 	}
 
-	doReq := func(method, url string, token, idempKey string, body any) (int, error) {
+	doReq := func(method, url string, token, idempKey string, body any) (int, []byte, error) {
 		var r io.Reader
 		if body != nil {
 			raw, err := json.Marshal(body)
 			if err != nil {
-				return 0, err
+				return 0, nil, err
 			}
 			r = bytes.NewReader(raw)
 		}
 		req, err := http.NewRequestWithContext(ctx, method, url, r)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -69,11 +69,14 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
-		return resp.StatusCode, nil
+		if err != nil {
+			return resp.StatusCode, nil, err
+		}
+		return resp.StatusCode, data, nil
 	}
 
 	worker := strings.TrimRight(cfg.workerURL, "/")
@@ -87,12 +90,15 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 	// 1. /health de cada nodo
 	for _, n := range nodes {
 		check("health "+n, func() (string, error) {
-			st, err := doReq(http.MethodGet, n+"/health", "", "", nil)
+			st, data, err := doReq(http.MethodGet, n+"/health", "", "", nil)
 			if err != nil {
 				return "", err
 			}
 			if st != http.StatusOK {
 				return "", fmt.Errorf("esperaba 200, obtuvo %d", st)
+			}
+			if strings.TrimSpace(string(data)) != "ok" {
+				return "", fmt.Errorf("esperaba cuerpo ok, obtuvo %q", string(data))
 			}
 			return "200", nil
 		})
@@ -103,7 +109,7 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 	for _, base := range targets {
 		for _, p := range []string{"/", "/api", "/api/setup"} {
 			check("404 "+base+p, func() (string, error) {
-				st, err := doReq(http.MethodGet, base+p, "", "", nil)
+				st, _, err := doReq(http.MethodGet, base+p, "", "", nil)
 				if err != nil {
 					return "", err
 				}
@@ -118,7 +124,7 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 	// 3. 401 con token falso en Worker y cada nodo
 	for _, base := range targets {
 		check("401 "+base+"/notify", func() (string, error) {
-			st, err := doReq(http.MethodPost, base+"/notify", "nt_token_falso_smoke_invalido", "smoke-fake-"+fmt.Sprint(time.Now().UnixNano()), map[string]any{
+			st, _, err := doReq(http.MethodPost, base+"/notify", "nt_token_falso_smoke_invalido", "smoke-fake-"+fmt.Sprint(time.Now().UnixNano()), map[string]any{
 				"message": "smoke-check-invalid-token",
 			})
 			if err != nil {
@@ -141,19 +147,27 @@ func runSmoke(ctx context.Context, cfg smokeConfig) ([]smokeResult, error) {
 				"message": fmt.Sprintf("Prueba de humo (%s)", base),
 			}
 			check("notify "+base, func() (string, error) {
-				st1, err := doReq(http.MethodPost, base+"/notify", cfg.token, key, payload)
+				st1, body1, err := doReq(http.MethodPost, base+"/notify", cfg.token, key, payload)
 				if err != nil {
 					return "", err
 				}
 				if st1 != http.StatusOK && st1 != http.StatusAccepted {
 					return "", fmt.Errorf("primer envío esperaba 200/202, obtuvo %d", st1)
 				}
-				st2, err := doReq(http.MethodPost, base+"/notify", cfg.token, key, payload)
+				st2, body2, err := doReq(http.MethodPost, base+"/notify", cfg.token, key, payload)
 				if err != nil {
 					return "", err
 				}
 				if st2 != http.StatusOK && st2 != http.StatusAccepted {
 					return "", fmt.Errorf("repetición esperaba 200/202, obtuvo %d", st2)
+				}
+				var r1, r2 struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(body1, &r1); err == nil && r1.ID != "" {
+					if err := json.Unmarshal(body2, &r2); err == nil && r2.ID != "" && r1.ID != r2.ID {
+						return "", fmt.Errorf("repetición devolvió distinto id: %s vs %s", r1.ID, r2.ID)
+					}
 				}
 				return fmt.Sprintf("%d/%d", st1, st2), nil
 			})

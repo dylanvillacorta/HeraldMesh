@@ -103,6 +103,9 @@ func (s *smtpServer) handleConn(conn net.Conn) {
 			bw = bufio.NewWriter(conn)
 			tlsActive = true
 			security = "starttls"
+			// RFC 3207 §4.2: descartar estado previo tras STARTTLS.
+			authUser, authPass = "", ""
+			mailFrom, rcptTo = "", nil
 
 		case "AUTH":
 			parts := strings.Fields(arg)
@@ -131,15 +134,19 @@ func (s *smtpServer) handleConn(conn net.Conn) {
 					_ = writeLine("501 5.5.2 Invalid base64")
 					continue
 				}
-				fields := bytes.Split(decoded, []byte{0})
+				fields := bytes.SplitN(decoded, []byte{0}, 3)
 				if len(fields) < 3 {
 					_ = writeLine("535 5.7.8 Authentication credentials invalid")
 					continue
 				}
-				authUser = string(fields[1])
-				authPass = string(fields[2])
-				if handled := s.applyAuthRule(conn, writeLine, authUser, authPass); handled {
+				candUser := string(fields[1])
+				candPass := string(fields[2])
+				ok, closed := s.applyAuthRule(conn, writeLine, candUser, candPass)
+				if closed {
 					return
+				}
+				if ok {
+					authUser, authPass = candUser, candPass
 				}
 			case "LOGIN":
 				if err := writeLine("334 VXNlcm5hbWU6"); err != nil {
@@ -166,10 +173,14 @@ func (s *smtpServer) handleConn(conn net.Conn) {
 					_ = writeLine("501 5.5.2 Invalid base64")
 					continue
 				}
-				authUser = string(uBytes)
-				authPass = string(pBytes)
-				if handled := s.applyAuthRule(conn, writeLine, authUser, authPass); handled {
+				candUser := string(uBytes)
+				candPass := string(pBytes)
+				ok, closed := s.applyAuthRule(conn, writeLine, candUser, candPass)
+				if closed {
 					return
+				}
+				if ok {
+					authUser, authPass = candUser, candPass
 				}
 			default:
 				_ = writeLine("504 5.5.4 Unrecognized authentication type")
@@ -245,7 +256,7 @@ func (s *smtpServer) handleConn(conn net.Conn) {
 				mailFrom, rcptTo = "", nil
 				continue
 			case ModeHang:
-				time.Sleep(s.state.hangWait)
+				s.waitHang()
 				return
 			case ModeRefuse:
 				return
@@ -287,29 +298,42 @@ func (s *smtpServer) handleConn(conn net.Conn) {
 	}
 }
 
-func (s *smtpServer) applyAuthRule(conn net.Conn, writeLine func(string) error, user, pass string) bool {
-	rule := s.state.resolveRule("smtp", smtpCreds(user, pass)...)
+func (s *smtpServer) waitHang() {
+	timer := time.NewTimer(s.state.hangWait)
+	defer timer.Stop()
+	select {
+	case <-s.state.stopCh:
+	case <-timer.C:
+	}
+}
+
+func (s *smtpServer) applyAuthRule(conn net.Conn, writeLine func(string) error, user, pass string) (accepted bool, closed bool) {
+	creds := smtpCreds(user, pass)
+	rule := s.state.peekRule("smtp", creds...)
 	switch rule.Mode {
 	case ModeUnauthorized:
+		rule = s.state.resolveRule("smtp", creds...)
 		code := rule.SMTPCode
 		if code == 0 {
 			code = 535
 		}
 		_ = writeLine(fmt.Sprintf("%d 5.7.8 Authentication credentials invalid", code))
-		return false
+		return false, false
 	case ModeRefuse:
+		_ = s.state.resolveRule("smtp", creds...)
 		_ = conn.Close()
-		return true
+		return false, true
 	case ModeHang:
-		time.Sleep(s.state.hangWait)
-		return true
-	case ModeRateLimited, ModeServerError:
-		// Se permite pasar AUTH para que el error se aplique en DATA (salvo que pidan 535).
+		_ = s.state.resolveRule("smtp", creds...)
+		s.waitHang()
+		return false, true
+	case ModeRateLimited, ModeServerError, ModeNotFound:
+		// Se permite pasar AUTH sin consumir count para que el error se aplique en DATA.
 		_ = writeLine("235 2.7.0 Authentication successful")
-		return false
+		return true, false
 	default:
 		_ = writeLine("235 2.7.0 Authentication successful")
-		return false
+		return true, false
 	}
 }
 

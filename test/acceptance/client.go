@@ -87,6 +87,24 @@ func (c *apiClient) notify(ctx context.Context, token, idempKey string, payload 
 	return c.do(ctx, http.MethodPost, "/notify", payload, headers)
 }
 
+func httpGetStatus(ctx context.Context, url string, timeout time.Duration) (int, []byte, error) {
+	client := &http.Client{Timeout: timeout}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
 func waitUntil(ctx context.Context, timeout, interval time.Duration, desc string, fn func() (bool, error)) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error

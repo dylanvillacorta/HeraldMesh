@@ -60,11 +60,13 @@ type ruleKey struct {
 }
 
 type fakeState struct {
-	mu       sync.Mutex
-	nextID   int64
-	messages []RecordedMessage
-	rules    map[ruleKey]BehaviorRule
-	hangWait time.Duration
+	mu        sync.Mutex
+	nextID    int64
+	messages  []RecordedMessage
+	rules     map[ruleKey]BehaviorRule
+	hangWait  time.Duration
+	stopCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func newFakeState(hangWait time.Duration) *fakeState {
@@ -74,7 +76,12 @@ func newFakeState(hangWait time.Duration) *fakeState {
 	return &fakeState{
 		rules:    make(map[ruleKey]BehaviorRule),
 		hangWait: hangWait,
+		stopCh:   make(chan struct{}),
 	}
+}
+
+func (s *fakeState) close() {
+	s.closeOnce.Do(func() { close(s.stopCh) })
 }
 
 func normalizeChannel(ch string) string {
@@ -88,7 +95,7 @@ func normalizeChannel(ch string) string {
 	}
 }
 
-func (s *fakeState) setRule(r BehaviorRule) {
+func (s *fakeState) setRule(r BehaviorRule) BehaviorRule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r.Channel = normalizeChannel(r.Channel)
@@ -96,6 +103,7 @@ func (s *fakeState) setRule(r BehaviorRule) {
 		r.Credential = "*"
 	}
 	s.rules[ruleKey{channel: r.Channel, credential: r.Credential}] = r
+	return r
 }
 
 func (s *fakeState) clearRules() {
@@ -122,6 +130,15 @@ func (s *fakeState) listRules() []BehaviorRule {
 
 // resolveRule busca la regla más específica para el canal y cualquiera de las credenciales indicadas.
 func (s *fakeState) resolveRule(channel string, credentials ...string) BehaviorRule {
+	return s.lookupRule(channel, true, credentials...)
+}
+
+// peekRule consulta la regla más específica sin consumir su contador Remaining.
+func (s *fakeState) peekRule(channel string, credentials ...string) BehaviorRule {
+	return s.lookupRule(channel, false, credentials...)
+}
+
+func (s *fakeState) lookupRule(channel string, consume bool, credentials ...string) BehaviorRule {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -145,7 +162,7 @@ func (s *fakeState) resolveRule(channel string, credentials ...string) BehaviorR
 		if !ok {
 			continue
 		}
-		if r.Remaining > 0 {
+		if consume && r.Remaining > 0 {
 			r.Remaining--
 			if r.Remaining == 0 {
 				delete(s.rules, k)

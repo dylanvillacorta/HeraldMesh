@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -279,5 +280,185 @@ func TestControlAPI(t *testing.T) {
 	_ = resp.Body.Close()
 	if len(state.listMessages("", "", "")) != 0 {
 		t.Fatal("mensajes no se borraron")
+	}
+
+	// Validación y normalización en POST /behavior
+	resp, err = http.Post(srv.URL+"/behavior", "application/json",
+		strings.NewReader(`{"channel":"email","mode":"server_error","smtp_code":451}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /behavior email falló: %v %v", resp, err)
+	}
+	var setOut struct {
+		Rule BehaviorRule `json:"rule"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&setOut); err != nil {
+		t.Fatalf("decodificar respuesta /behavior: %v", err)
+	}
+	_ = resp.Body.Close()
+	if setOut.Rule.Channel != "smtp" || setOut.Rule.Credential != "*" {
+		t.Fatalf("POST /behavior devolvió regla sin normalizar: %+v", setOut.Rule)
+	}
+
+	resp, err = http.Post(srv.URL+"/behavior", "application/json",
+		strings.NewReader(`{"channel":"smtp","mode":"server_error","smtp_code":999}`))
+	if err != nil {
+		t.Fatalf("POST /behavior smtp_code inválido: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("esperaba 400 para smtp_code=999, obtuvo %d", resp.StatusCode)
+	}
+}
+
+func TestSMTPCountRuleNotConsumedTwiceByAuth(t *testing.T) {
+	state, _, tlsAddr, _, _, cleanup := startTestFakes(t)
+	defer cleanup()
+
+	_, tlsPort, _ := net.SplitHostPort(tlsAddr)
+	newSMTP := func() *smtp.Service {
+		svc := &smtp.Service{}
+		q := url.Values{}
+		q.Set("fromAddress", "avisos@lab.test")
+		q.Set("toAddresses", "uno@lab.test")
+		q.Set("auth", "Plain")
+		q.Set("encryption", "ImplicitTLS")
+		q.Set("skiptlsverify", "yes")
+		u, err := url.Parse("smtp://usuario:secreto@127.0.0.1:" + tlsPort + "/?" + q.Encode())
+		if err != nil {
+			t.Fatalf("url.Parse: %v", err)
+		}
+		if err := svc.Initialize(u, log.New(io.Discard, "", 0)); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		return svc
+	}
+
+	// Con count=1 en server_error (451), AUTH no debe consumir la regla antes de DATA.
+	state.setRule(BehaviorRule{Channel: "smtp", Credential: "secreto", Mode: ModeServerError, SMTPCode: 451, Remaining: 1})
+	err := newSMTP().Send("debe fallar una sola vez", nil)
+	if err == nil || !strings.Contains(err.Error(), "451") {
+		t.Fatalf("primer envío esperaba error 451 (count=1), obtuvo: %v", err)
+	}
+	if err := newSMTP().Send("segundo envio ok", nil); err != nil {
+		t.Fatalf("segundo envío debía pasar tras agotarse count=1, obtuvo: %v", err)
+	}
+}
+
+func TestSMTPStartTLSResetsState(t *testing.T) {
+	_, _, _, startTLSAddr, caPEM, cleanup := startTestFakes(t)
+	defer cleanup()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+
+	conn, err := net.DialTimeout("tcp", startTLSAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial starttls: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	br := bufio.NewReader(conn)
+	readReply := func() string {
+		var out strings.Builder
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("leer respuesta SMTP: %v", err)
+			}
+			out.WriteString(line)
+			if len(line) >= 4 && line[3] == ' ' {
+				return out.String()
+			}
+		}
+	}
+	writeCmd := func(s string) {
+		if _, err := conn.Write([]byte(s + "\r\n")); err != nil {
+			t.Fatalf("escribir SMTP %q: %v", s, err)
+		}
+	}
+
+	readReply() // 220
+	writeCmd("EHLO cliente.test")
+	readReply() // 250...
+	writeCmd("MAIL FROM:<previo@lab.test>")
+	readReply() // 250
+	writeCmd("RCPT TO:<previo@lab.test>")
+	readReply() // 250
+	writeCmd("STARTTLS")
+	if r := readReply(); !strings.HasPrefix(r, "220") {
+		t.Fatalf("esperaba 220 Ready to start TLS, obtuvo: %q", r)
+	}
+
+	tlsConn := tls.Client(conn, &tls.Config{RootCAs: pool, ServerName: "smtp.lab"})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("handshake STARTTLS: %v", err)
+	}
+	conn = tlsConn
+	br = bufio.NewReader(conn)
+	writeCmd("DATA")
+	reply := readReply()
+	if !strings.HasPrefix(reply, "503") {
+		t.Fatalf("tras STARTTLS el estado debía reiniciarse y DATA responder 503, obtuvo: %q", reply)
+	}
+}
+
+func TestTelegramMessageTooLongAndRulePrecedence(t *testing.T) {
+	state, tgURL, _, _, caPEM, cleanup := startTestFakes(t)
+	defer cleanup()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	token := "123456:ABC-test-limit"
+
+	// 4097 unidades UTF-16 (caracteres ASCII) debe devolver 400.
+	longText := strings.Repeat("a", 4097)
+	body, _ := json.Marshal(map[string]any{"chat_id": "-1001234", "text": longText})
+	resp, err := client.Post(tgURL+"/bot"+token+"/sendMessage", "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("POST largo falló: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(strings.ToLower(string(respBody)), "too long") {
+		t.Fatalf("esperaba 400 message is too long, obtuvo %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	// Regla unauthorized debe aplicarse aunque el cuerpo esté mal formado.
+	state.setRule(BehaviorRule{Channel: "telegram", Credential: token, Mode: ModeUnauthorized})
+	resp, err = client.Post(tgURL+"/bot"+token+"/sendMessage", "application/json", strings.NewReader("{malformed"))
+	if err != nil {
+		t.Fatalf("POST unauthorized falló: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("esperaba 401 con cuerpo mal formado, obtuvo %d", resp.StatusCode)
+	}
+}
+
+func TestTelegramHangStopsOnClose(t *testing.T) {
+	state := newFakeState(30 * time.Second)
+	state.setRule(BehaviorRule{Channel: "telegram", Credential: "tok", Mode: ModeHang})
+
+	srv := httptest.NewServer(&telegramHandler{state: state})
+	defer srv.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := http.Post(srv.URL+"/bottok/sendMessage", "application/json", strings.NewReader(`{"chat_id":"1","text":"hi"}`))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	state.close()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("hang no se desbloqueó al cerrar fakeState")
 	}
 }

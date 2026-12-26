@@ -23,10 +23,11 @@ type dockerEnv struct {
 	logsDir    string
 	keep       bool
 
-	mu         sync.Mutex
-	containers []string
-	networks   []string
-	volumes    []string
+	mu          sync.Mutex
+	cleanupOnce sync.Once
+	containers  []string
+	networks    []string
+	volumes     []string
 }
 
 func newDockerEnv(runID, image, fakesImage, logsDir string, keep bool) *dockerEnv {
@@ -54,7 +55,7 @@ func (d *dockerEnv) run(ctx context.Context, args ...string) (string, error) {
 
 func (d *dockerEnv) buildFakesImage(ctx context.Context, repoRoot string) error {
 	dockerfile := filepath.Join(repoRoot, "test", "fakes", "Dockerfile")
-	_, err := d.run(ctx, "build", "-f", dockerfile, "-t", d.fakesImage, repoRoot)
+	_, err := d.run(ctx, "build", "--label", "heraldmesh=true", "--label", d.label, "-f", dockerfile, "-t", d.fakesImage, repoRoot)
 	return err
 }
 
@@ -337,25 +338,56 @@ func (d *dockerEnv) cleanup() {
 	if d.keep {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	d.cleanupOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
 
-	filter := "label=" + d.label
-	if out, err := d.run(ctx, "ps", "-aq", "--filter", filter); err == nil && out != "" {
-		for _, id := range strings.Fields(out) {
-			_, _ = d.run(ctx, "rm", "-f", id)
+		filter := "label=" + d.label
+		if out, err := d.run(ctx, "ps", "-aq", "--filter", filter); err == nil && out != "" {
+			for _, id := range strings.Fields(out) {
+				_, _ = d.run(ctx, "rm", "-f", id)
+			}
 		}
-	}
-	if out, err := d.run(ctx, "network", "ls", "-q", "--filter", filter); err == nil && out != "" {
-		for _, id := range strings.Fields(out) {
-			_, _ = d.run(ctx, "network", "rm", id)
+		if out, err := d.run(ctx, "network", "ls", "-q", "--filter", filter); err == nil && out != "" {
+			for _, id := range strings.Fields(out) {
+				_, _ = d.run(ctx, "network", "rm", id)
+			}
 		}
-	}
-	if out, err := d.run(ctx, "volume", "ls", "-q", "--filter", filter); err == nil && out != "" {
-		for _, id := range strings.Fields(out) {
-			_, _ = d.run(ctx, "volume", "rm", id)
+		if out, err := d.run(ctx, "volume", "ls", "-q", "--filter", filter); err == nil && out != "" {
+			for _, id := range strings.Fields(out) {
+				_, _ = d.run(ctx, "volume", "rm", id)
+			}
 		}
+		if d.fakesImage != "" {
+			if out, err := d.run(ctx, "images", "-q", "--filter", filter); err == nil && out != "" {
+				for _, id := range strings.Fields(out) {
+					_, _ = d.run(ctx, "rmi", "-f", id)
+				}
+			}
+		}
+	})
+}
+
+func (d *dockerEnv) inspectContainer(ctx context.Context, container string) (startedAt string, restartCount int, exitCode int, err error) {
+	out, err := d.run(ctx, "inspect", "--format", "{{json .State}}|{{.RestartCount}}", container)
+	if err != nil {
+		return "", 0, 0, err
 	}
+	parts := strings.SplitN(out, "|", 2)
+	if len(parts) != 2 {
+		return "", 0, 0, fmt.Errorf("salida inspect inesperada: %q", out)
+	}
+	var st struct {
+		StartedAt string `json:"StartedAt"`
+		ExitCode  int    `json:"ExitCode"`
+	}
+	if err := json.Unmarshal([]byte(parts[0]), &st); err != nil {
+		return "", 0, 0, fmt.Errorf("parsear estado inspect: %w", err)
+	}
+	if _, err := fmt.Sscanf(strings.TrimSpace(parts[1]), "%d", &restartCount); err != nil {
+		return "", 0, 0, fmt.Errorf("parsear RestartCount: %w", err)
+	}
+	return st.StartedAt, restartCount, st.ExitCode, nil
 }
 
 func extractSetupCode(logs string) (string, bool) {
@@ -371,7 +403,7 @@ func extractSetupCode(logs string) (string, bool) {
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			continue
 		}
-		if entry.SetupCode != "" && (entry.Msg == "codigo de configuracion" || entry.Msg == "") {
+		if entry.SetupCode != "" && entry.Msg == "codigo de configuracion" {
 			return entry.SetupCode, true
 		}
 	}

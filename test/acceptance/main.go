@@ -61,6 +61,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "obtener directorio actual: %v\n", err)
 		os.Exit(1)
 	}
+	if _, err := os.Stat(filepath.Join(repoRoot, "test", "fakes", "Dockerfile")); err != nil {
+		fmt.Fprintf(os.Stderr, "ejecuta este programa desde la raíz del repositorio (no existe %s)\n", filepath.Join(repoRoot, "test", "fakes", "Dockerfile"))
+		os.Exit(1)
+	}
 	workerPath, cleanupWorker, err := resolveWorkerPath(repoRoot, *workerFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "resolver Worker: %v\n", err)
@@ -81,22 +85,29 @@ func main() {
 		os.Exit(1)
 	}
 
-	env := newDockerEnv(runID, *image, "heraldmesh-fakes:test", outLogs, *keep)
+	env := newDockerEnv(runID, *image, "heraldmesh-fakes:test-"+runID, outLogs, *keep)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var wg sync.WaitGroup
+	var interrupted sync.Map
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
 		<-sigCh
-		fmt.Fprintln(os.Stderr, "\ninterrumpido: limpiando recursos de Docker...")
+		interrupted.Store("yes", true)
+		fmt.Fprintln(os.Stderr, "\ninterrumpido: esperando operaciones en curso y limpiando recursos de Docker...")
 		cancel()
-		env.cleanup()
-		os.Exit(130)
 	}()
 	defer env.cleanup()
 
 	if err := env.buildFakesImage(ctx, repoRoot); err != nil {
+		if _, wasInt := interrupted.Load("yes"); wasInt {
+			env.cleanup()
+			cleanupWorker()
+			os.Exit(130)
+		}
 		fmt.Fprintf(os.Stderr, "construir imagen de canales falsos: %v\n", err)
 		os.Exit(1)
 	}
@@ -107,13 +118,23 @@ func main() {
 	}
 	sem := make(chan struct{}, workers)
 	results := make([]scenarioResult, len(selected))
-	var wg sync.WaitGroup
 
 	for i, sc := range selected {
 		wg.Add(1)
 		go func(idx int, def scenarioDef) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				results[idx] = scenarioResult{
+					Code:     def.code,
+					Desc:     def.desc,
+					OK:       false,
+					Duration: "0s",
+					Error:    "cancelado",
+				}
+				return
+			}
 			defer func() { <-sem }()
 
 			start := time.Now()
@@ -132,6 +153,12 @@ func main() {
 		}(i, sc)
 	}
 	wg.Wait()
+
+	if _, wasInt := interrupted.Load("yes"); wasInt {
+		env.cleanup()
+		cleanupWorker()
+		os.Exit(130)
+	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "ESCENARIO\tRESULTADO\tDURACIÓN\tDETALLE")

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type telegramHandler struct {
@@ -36,12 +38,6 @@ func (h *telegramHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chatID, threadID, text, parseMode, err := parseTelegramBody(r)
-	if err != nil {
-		writeTGError(w, http.StatusBadRequest, "Bad Request: "+err.Error(), 0)
-		return
-	}
-
 	rule := h.state.resolveRule("telegram", token)
 	switch rule.Mode {
 	case ModeUnauthorized:
@@ -66,6 +62,7 @@ func (h *telegramHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer timer.Stop()
 		select {
 		case <-r.Context().Done():
+		case <-h.state.stopCh:
 		case <-timer.C:
 		}
 		return
@@ -79,12 +76,22 @@ func (h *telegramHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 
+	chatID, threadID, text, parseMode, err := parseTelegramBody(r)
+	if err != nil {
+		writeTGError(w, http.StatusBadRequest, "Bad Request: "+err.Error(), 0)
+		return
+	}
+
 	if chatID == "" {
 		writeTGError(w, http.StatusBadRequest, "Bad Request: chat_id is empty", 0)
 		return
 	}
 	if text == "" {
 		writeTGError(w, http.StatusBadRequest, "Bad Request: message text is empty", 0)
+		return
+	}
+	if len(utf16.Encode([]rune(text))) > 4096 {
+		writeTGError(w, http.StatusBadRequest, "Bad Request: message is too long", 0)
 		return
 	}
 
@@ -147,7 +154,9 @@ func parseTelegramBody(r *http.Request) (chatID string, threadID int64, text str
 		return "", 0, "", "", err
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
 		return "", 0, "", "", err
 	}
 	switch v := payload["chat_id"].(type) {
@@ -167,6 +176,10 @@ func parseTelegramBody(r *http.Request) (chatID string, threadID int64, text str
 	switch v := payload["message_thread_id"].(type) {
 	case float64:
 		threadID = int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			threadID = n
+		}
 	case string:
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			threadID = n

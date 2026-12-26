@@ -108,6 +108,7 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	state.close()
 	_ = tgSrv.Shutdown(ctx)
 	_ = ctrlSrv.Shutdown(ctx)
 	_ = smtpTLSLn.Close()

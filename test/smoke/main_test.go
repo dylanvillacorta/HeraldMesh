@@ -87,3 +87,78 @@ func TestRunSmokeDetectsExposedAPI(t *testing.T) {
 		t.Fatalf("esperaba fallo en /api expuesto, obtuvo: %+v", results)
 	}
 }
+
+func TestRunSmokeDetectsBadHealthBody(t *testing.T) {
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("mal"))
+		case "/notify":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer bad.Close()
+
+	results, err := runSmoke(context.Background(), smokeConfig{
+		workerURL: bad.URL,
+		nodes:     []string{bad.URL},
+		timeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("runSmoke error: %v", err)
+	}
+	var sawFail bool
+	for _, r := range results {
+		if !r.OK && strings.HasPrefix(r.Name, "health ") {
+			sawFail = true
+		}
+	}
+	if !sawFail {
+		t.Fatalf("esperaba fallo cuando /health no devuelve ok, obtuvo: %+v", results)
+	}
+}
+
+func TestRunSmokeDetectsNonIdempotentNotify(t *testing.T) {
+	const tok = "nt_valido_prueba"
+	seq := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		case r.Method == http.MethodPost && r.URL.Path == "/notify":
+			if r.Header.Get("Authorization") != "Bearer "+tok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			seq++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"msg-` + string(rune('0'+seq)) + `","status":"sent"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	results, err := runSmoke(context.Background(), smokeConfig{
+		workerURL: srv.URL,
+		token:     tok,
+		timeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("runSmoke error: %v", err)
+	}
+	var sawFail bool
+	for _, r := range results {
+		if !r.OK && strings.HasPrefix(r.Name, "notify ") {
+			sawFail = true
+		}
+	}
+	if !sawFail {
+		t.Fatalf("esperaba fallo cuando la repetición devuelve distinto id, obtuvo: %+v", results)
+	}
+}

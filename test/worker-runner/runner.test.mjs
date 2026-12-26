@@ -59,7 +59,7 @@ test("createTunnelFetch aplica la regla de rutas del Tunnel", async () => {
     "http://127.0.0.1:9001/health",
   ]);
 
-  for (const badPath of ["/", "/api", "/api/setup", "/index.html", "/notify/extra", "/NOTIFY", "/sync/"]) {
+  for (const badPath of ["/", "/api", "/api/setup", "/index.html", "/notify/extra", "/NOTIFY", "/sync/", "/api/../notify", "//notify"]) {
     const res = await tunnelFetch(`https://n2.tudominio.com${badPath}`);
     assert.equal(res.status, 404, `esperaba 404 para ${badPath}`);
   }

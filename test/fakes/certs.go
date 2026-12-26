@@ -96,8 +96,28 @@ func generateCerts(hosts []string, certDir string) (*tls.Config, []byte, error) 
 			return nil, nil, fmt.Errorf("crear carpeta de certificados: %w", err)
 		}
 		caPath := filepath.Join(certDir, "ca.crt")
-		if err := os.WriteFile(caPath, caPEM, 0o644); err != nil {
-			return nil, nil, fmt.Errorf("escribir ca.crt: %w", err)
+		tmpFile, err := os.CreateTemp(certDir, ".ca-*.crt.tmp")
+		if err != nil {
+			return nil, nil, fmt.Errorf("crear temporal ca.crt: %w", err)
+		}
+		tmpPath := tmpFile.Name()
+		if _, err := tmpFile.Write(caPEM); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, nil, fmt.Errorf("escribir temporal ca.crt: %w", err)
+		}
+		if err := tmpFile.Chmod(0o644); err != nil {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			return nil, nil, fmt.Errorf("permisos ca.crt: %w", err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, fmt.Errorf("cerrar temporal ca.crt: %w", err)
+		}
+		if err := os.Rename(tmpPath, caPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, nil, fmt.Errorf("renombrar ca.crt: %w", err)
 		}
 	}
 

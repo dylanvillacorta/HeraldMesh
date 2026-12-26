@@ -28,8 +28,10 @@ export function createTunnelFetch(nodeMap, baseFetch = globalThis.fetch) {
       return new Response(null, { status: 404 });
     }
 
-    // Aplica la regla de rutas del Tunnel antes de reenviar al nodo real.
-    if (!TUNNEL_PATH_RE.test(url.pathname)) {
+    // Rechaza rutas con .. o // antes de la normalización de URL.
+    const rawPathMatch = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]+([^?#]*)/i.exec(rawUrl);
+    const rawPath = rawPathMatch ? rawPathMatch[1] : url.pathname;
+    if (rawPath !== url.pathname || !TUNNEL_PATH_RE.test(rawPath)) {
       return new Response(null, { status: 404 });
     }
 
@@ -107,6 +109,7 @@ export async function startWorkerServer({ workerPath, nodeMap, host = "127.0.0.1
   const close = () =>
     new Promise((resolve) => {
       globalThis.fetch = originalFetch;
+      server.closeAllConnections?.();
       server.close(() => resolve());
     });
 
@@ -126,21 +129,25 @@ function parseArgs(argv) {
     switch (flag) {
       case "--worker":
       case "-worker":
+        if (next === undefined) throw new Error(`Falta valor para ${flag}`);
         args.worker = next;
         i++;
         break;
       case "--host":
       case "-host":
+        if (next === undefined) throw new Error(`Falta valor para ${flag}`);
         args.host = next;
         i++;
         break;
       case "--port":
       case "-port":
+        if (next === undefined) throw new Error(`Falta valor para ${flag}`);
         args.port = Number(next);
         i++;
         break;
       case "--nodes":
       case "-nodes":
+        if (next === undefined) throw new Error(`Falta valor para ${flag}`);
         args.nodes = next;
         i++;
         break;

@@ -55,8 +55,16 @@ func (h *controlHandler) handleSetBehavior(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "modo no soportado"})
 		return
 	}
-	h.state.setRule(rule)
-	writeJSON(w, http.StatusOK, map[string]any{"rule": rule})
+	if rule.RetryAfter < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "retry_after inválido"})
+		return
+	}
+	if rule.SMTPCode != 0 && (rule.SMTPCode < 400 || rule.SMTPCode > 599) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "smtp_code debe estar entre 400 y 599"})
+		return
+	}
+	saved := h.state.setRule(rule)
+	writeJSON(w, http.StatusOK, map[string]any{"rule": saved})
 }
 
 func (h *controlHandler) handleClearBehavior(w http.ResponseWriter, r *http.Request) {
