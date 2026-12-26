@@ -369,17 +369,33 @@ func removeDBWithSidecars(path string) {
 	_ = os.Remove(path + "-shm")
 }
 
+// backupExistingFile guarda una copia con la fecha en el nombre si path existe (S8).
+func backupExistingFile(path string, now time.Time) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("comprobar archivo previo %s: %w", filepath.Base(path), err)
+	}
+	backupPath := fmt.Sprintf("%s.%s.bak", path, now.UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(path, backupPath); err != nil {
+		return fmt.Errorf("respaldar archivo previo %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
 // backupExistingClusterKey guarda una copia con la fecha en el nombre si existe
 // un cluster.key previo sin base de datos (S8).
 func backupExistingClusterKey(keyPath string, now time.Time) error {
-	if _, err := os.Stat(keyPath); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("comprobar cluster.key previo: %w", err)
-	}
-	backupPath := fmt.Sprintf("%s.%s.bak", keyPath, now.UTC().Format("20060102T150405.000000000Z"))
-	if err := os.Rename(keyPath, backupPath); err != nil {
-		return fmt.Errorf("respaldar cluster.key previo: %w", err)
+	return backupExistingFile(keyPath, now)
+}
+
+// backupExistingDBSidecars aparta archivos -wal y -shm huérfanos de una base
+// que ya no está, para que SQLite no los aplique sobre la base nueva (S8).
+func backupExistingDBSidecars(dbPath string, now time.Time) error {
+	for _, suf := range []string{"-wal", "-shm"} {
+		if err := backupExistingFile(dbPath+suf, now); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -484,6 +500,9 @@ func (s *Service) prepareAndInstall(nodeID string, kr *keyring.Keyring, priv []b
 	}
 
 	if err := s.runStepHook("rename_db"); err != nil {
+		return ConfiguredNode{}, err
+	}
+	if err := backupExistingDBSidecars(dbPath, s.now()); err != nil {
 		return ConfiguredNode{}, err
 	}
 	if err := os.Rename(tmpDBPath, dbPath); err != nil {
