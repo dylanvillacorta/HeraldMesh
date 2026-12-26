@@ -377,6 +377,8 @@ func backupExistingFile(path string, now time.Time) error {
 		return fmt.Errorf("comprobar archivo previo %s: %w", filepath.Base(path), err)
 	}
 	backupPath := fmt.Sprintf("%s.%s.bak", path, now.UTC().Format("20060102T150405.000000000Z"))
+	// S0: contiene datos o claves de antes. Que no se puedan cerrar los permisos no impide apartarlo.
+	_ = store.RestrictFile(path)
 	if err := os.Rename(path, backupPath); err != nil {
 		return fmt.Errorf("respaldar archivo previo %s: %w", filepath.Base(path), err)
 	}

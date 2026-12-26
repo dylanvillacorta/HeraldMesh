@@ -327,6 +327,39 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// makePrivate deja la base y sus auxiliares solo para el usuario del servicio (S0). Crea la base vacía si
+// no existe, porque SQLite usaría el umask y copia sus permisos a -wal y -shm. A los archivos que ya
+// existen solo les quita permisos: no da escritura a una base de solo lectura (S3).
+//
+// Nunca abre un archivo existente: al cerrarlo, POSIX soltaría los bloqueos que SQLite tuviera sobre él.
+func makePrivate(dbPath string) error {
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		_ = f.Close()
+	}
+	// Si no se puede crear, el error lo da SQLite al abrirla.
+	var errs []error
+	for _, suf := range []string{"", "-wal", "-shm", "-journal"} {
+		errs = append(errs, RestrictFile(dbPath+suf))
+	}
+	return errors.Join(errs...)
+}
+
+// RestrictFile quita a otros usuarios los permisos sobre path, si existe (S0).
+func RestrictFile(path string) error {
+	fi, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if perm := fi.Mode().Perm(); perm&^0o600 != 0 {
+		return os.Chmod(path, perm&0o600)
+	}
+	return nil
+}
+
 func isCannotOpenError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "unable to open database file")
 }
@@ -445,6 +478,10 @@ func Open(opts Options) (*Store, error) {
 
 	if err := os.MkdirAll(filepath.Dir(opts.Path), 0o700); err != nil {
 		return nil, fmt.Errorf("crear directorio de datos: %w", err)
+	}
+
+	if err := makePrivate(opts.Path); err != nil {
+		logger.Warn("no se pudieron cerrar los permisos de la base de datos a otros usuarios", "error", err.Error())
 	}
 
 	db, err := sql.Open("sqlite", sqliteDSN(opts.Path, false))
