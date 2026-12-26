@@ -230,9 +230,18 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	if c.store != nil && c.store.IsReadOnly() {
 		return RejoinResult{}, ErrReadOnly
 	}
+	// Un código para otro nombre se rechaza antes de usarlo: el nodo que invita daría de alta ese
+	// nombre con la clave pública de este nodo y la invitación quedaría gastada.
+	payload, _, err := DecodeInviteCode(inviteCode)
+	if err != nil {
+		return RejoinResult{}, fmt.Errorf("%w: %v", ErrInvalidInvite, err)
+	}
+	if payload.NodeID != c.nodeID {
+		return RejoinResult{}, fmt.Errorf("%w: el código es para el nodo %s, no para %s", ErrInvalidInvite, payload.NodeID, c.nodeID)
+	}
 	// N14: comprobarlo antes de unirse, para no gastar una invitación que no se podría aprovechar.
 	c.rotMu.Lock()
-	err := c.ensureReencryptedLocked()
+	err = c.ensureReencryptedLocked()
 	c.rotMu.Unlock()
 	if err != nil {
 		return RejoinResult{}, err
@@ -245,9 +254,6 @@ func (c *Cluster) Rejoin(ctx context.Context, inviteCode string) (RejoinResult, 
 	jr, err := PerformJoin(ctx, c.httpClient, c.now, inviteCode, pub)
 	if err != nil {
 		return RejoinResult{}, err
-	}
-	if jr.NodeID != c.nodeID {
-		return RejoinResult{}, fmt.Errorf("%w: el código es para el nodo %s, no para %s", ErrInvalidInvite, jr.NodeID, c.nodeID)
 	}
 	if err := c.adoptJoinedKey(jr); err != nil {
 		return RejoinResult{}, err
