@@ -11,10 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dylanvillacorta/heraldmesh/internal/keyring"
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
 )
 
 func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeout time.Duration, usePrevious bool, op string, body any) (Response, error) {
+	return c.sendToNodeWithKey(ctx, nodeID, nodeURL, timeout, usePrevious, "", nil, op, body)
+}
+
+func (c *Cluster) sendToNodeWithKey(ctx context.Context, nodeID, nodeURL string, timeout time.Duration, usePrevious bool, overrideKeyID string, overrideRawKey []byte, op string, body any) (Response, error) {
 	if timeout <= 0 {
 		timeout = c.requestTimeout
 	}
@@ -24,7 +29,18 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 	var keyID string
 	var syncKey []byte
 	var err error
-	if usePrevious {
+	hasOverride := len(overrideRawKey) == keyring.KeySize
+	switch {
+	case hasOverride:
+		keyID = overrideKeyID
+		if keyID == "" {
+			keyID = keyring.KeyID(overrideRawKey)
+		}
+		syncKey, err = keyring.DeriveSyncKey(overrideRawKey, c.nodeID)
+		if err != nil {
+			return Response{}, fmt.Errorf("derivar clave /sync específica: %w", err)
+		}
+	case usePrevious:
 		var ok bool
 		keyID, syncKey, ok, err = c.kr.PreviousSyncKey(c.nodeID)
 		if err != nil {
@@ -33,7 +49,7 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 		if !ok {
 			return Response{}, errors.New("no hay clave anterior para enviar key_rotate")
 		}
-	} else {
+	default:
 		keyID, syncKey, err = c.kr.CurrentSyncKey(c.nodeID)
 		if err != nil {
 			return Response{}, fmt.Errorf("obtener clave /sync actual: %w", err)
@@ -85,8 +101,10 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 	c.recordClockSkew(nodeID, httpResp.Header.Get("Date"), now)
 
 	if httpResp.StatusCode == http.StatusNotFound {
-		// N17: comprobar /health para distinguir nodo inalcanzable de problema de clave/reloj.
-		c.handlePeer404(reqCtx, nodeID, nodeURL)
+		// N17: mientras el nodo tenga una rotación pendiente, no marcarlo como sin autorizar.
+		if !c.isPeerRotationPending(nodeID) {
+			c.handlePeer404(reqCtx, nodeID, nodeURL)
+		}
 		return Response{}, fmt.Errorf("%w (%s)", ErrUnauthorized, nodeID)
 	}
 	if httpResp.StatusCode != http.StatusOK {
@@ -116,8 +134,15 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 		return Response{}, fmt.Errorf("%w (%s): emisor, receptor o ID no coinciden", ErrUnauthorized, nodeID)
 	}
 
-	respKey, isPrevResp, err := c.kr.SyncKeyForNode(respEnv.KeyID, nodeID)
-	if err != nil || (isPrevResp && !usePrevious) {
+	var respKey []byte
+	var isPrevResp bool
+	if hasOverride && respEnv.KeyID == keyID {
+		respKey, err = keyring.DeriveSyncKey(overrideRawKey, nodeID)
+		isPrevResp = true
+	} else {
+		respKey, isPrevResp, err = c.kr.SyncKeyForNode(respEnv.KeyID, nodeID)
+	}
+	if err != nil || (isPrevResp && !usePrevious && !hasOverride) {
 		c.markPeerUnauthorized(nodeID, "clave de respuesta desconocida")
 		return Response{}, fmt.Errorf("%w (%s): key_id de respuesta desconocido", ErrUnauthorized, nodeID)
 	}
@@ -128,7 +153,11 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 		return Response{}, fmt.Errorf("%w (%s): fallo de autenticación en respuesta", ErrUnauthorized, nodeID)
 	}
 
-	tsDiff := now.Sub(time.UnixMilli(respEnv.TS).UTC())
+	// C9: si la respuesta trae un sobre válido, usar la hora del sobre (Cloudflare pone su propia Date).
+	remoteTS := time.UnixMilli(respEnv.TS).UTC()
+	c.recordClockSkewTime(nodeID, remoteTS, now)
+
+	tsDiff := now.Sub(remoteTS)
 	if tsDiff < 0 {
 		tsDiff = -tsDiff
 	}
@@ -144,6 +173,9 @@ func (c *Cluster) sendToNode(ctx context.Context, nodeID, nodeURL string, timeou
 	}
 
 	c.markPeerOK(nodeID, now)
+	if !isPrevResp {
+		c.clearPeerRejoinIfConfirmed(nodeID)
+	}
 	return parsed, nil
 }
 

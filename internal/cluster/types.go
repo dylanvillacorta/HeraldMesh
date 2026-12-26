@@ -18,6 +18,8 @@ var (
 	ErrJoinFailed        = errors.New("no se pudo completar la unión al clúster")
 	ErrUnauthorized      = errors.New("petición /sync rechazada por autenticación")
 	ErrReadOnly          = errors.New("el nodo está en modo solo lectura")
+	ErrNodeRemoved       = errors.New("este nodo fue retirado del clúster y debe volver a unirse")
+	ErrReencryptPending  = errors.New("quedan datos pendientes de recifrar con la clave anterior")
 
 	// Errores de protocolo para msg_put (contratos.md 3.3).
 	ErrMsgConflict = errors.New("conflict")

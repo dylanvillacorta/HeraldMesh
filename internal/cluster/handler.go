@@ -29,10 +29,9 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// C10: límite de 16 MB.
-	limited := http.MaxBytesReader(w, r.Body, MaxEnvelopeBytes)
-	rawBody, err := io.ReadAll(limited)
-	if err != nil {
+	// C10: cuerpos mayores de 1 MB o sin longitud declarada esperan turno (máximo 4 a la vez).
+	rawBody, readOK := c.readLimitedSyncBody(w, r)
+	if !readOK {
 		rejectSync(w)
 		return
 	}
@@ -126,9 +125,23 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectSync(w)
 		return
 	}
+	// Si el emisor autenticó con la clave actual, confirmar que ya no requiere readmisión ni rotación pendiente.
+	if !isPrevious {
+		c.clearPeerRejoinIfConfirmed(env.From)
+	}
 
 	var respPayload Response
 	var ok bool
+	// Recordar la clave exacta con la que llegó la petición para poder responder
+	// incluso si handleKeyRotate realiza una rotación adicional en línea (N13).
+	var reqRespKeyID string
+	var reqRespKey []byte
+	if isPrevious && req.Op == OpKeyRotate {
+		if prevID, pk, hasPrev, pErr := c.kr.PreviousSyncKey(c.nodeID); pErr == nil && hasPrev && prevID == env.KeyID {
+			reqRespKeyID = prevID
+			reqRespKey = pk
+		}
+	}
 	switch req.Op {
 	case OpKeyRotate:
 		respPayload, ok = c.handleKeyRotate(env, senderNode, req.Body)
@@ -156,14 +169,8 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// C4: la respuesta invierte from/to, usa la clave del nodo que responde y el mismo ID.
 	// Si la petición fue key_rotate con clave anterior, respondemos con la clave anterior
 	// para que el emisor pueda descifrarla incluso si nuestra época local difiere.
-	var resKeyID string
-	var resKey []byte
-	if isPrevious && req.Op == OpKeyRotate {
-		if prevID, pk, hasPrev, pErr := c.kr.PreviousSyncKey(c.nodeID); pErr == nil && hasPrev {
-			resKeyID = prevID
-			resKey = pk
-		}
-	}
+	resKeyID := reqRespKeyID
+	resKey := reqRespKey
 	if resKey == nil {
 		var kErr error
 		resKeyID, resKey, kErr = c.kr.CurrentSyncKey(c.nodeID)
@@ -176,7 +183,29 @@ func (c *Cluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.writeSealedResponse(w, resKey, resKeyID, env.From, env.ID, respPayload)
 }
 
+func (c *Cluster) readLimitedSyncBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.ContentLength < 0 || r.ContentLength > MaxUnthrottledBodyBytes {
+		select {
+		case c.largeBodySem <- struct{}{}:
+			defer func() { <-c.largeBodySem }()
+		case <-r.Context().Done():
+			return nil, false
+		}
+	}
+	limited := http.MaxBytesReader(w, r.Body, MaxEnvelopeBytes)
+	rawBody, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, false
+	}
+	return rawBody, true
+}
+
 func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope) {
+	// N15: un nodo retirado no admite nuevos nodos.
+	if c.IsRemoved() {
+		rejectSync(w)
+		return
+	}
 	if env.From != OpJoin || !strings.HasPrefix(env.KeyID, "join:") {
 		rejectSync(w)
 		return
@@ -275,23 +304,33 @@ func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope
 		PublicKey: base64.StdEncoding.EncodeToString(pubBytes),
 		Enabled:   true,
 	}
-	nodeRec, err := c.state.PutLocal(model.KindNode, inv.NodeID, nodeData, false)
-	if err != nil {
+	if _, err := c.state.PutLocal(model.KindNode, inv.NodeID, nodeData, false); err != nil {
 		c.logger.Error("no se pudo registrar el nodo unido", "node_id", inv.NodeID, "error", err.Error())
 		rejectSync(w)
 		return
 	}
-	if c.disableAutoPush {
-		go c.PushRecords(c.baseCtx(), []model.Record{nodeRec})
+	// Limpiar avisos de readmisión y rotación fallida tras completarse la unión/readmisión.
+	c.clearPeerRejoinIfConfirmed(inv.NodeID)
+
+	// Si el servicio aún no está arrancado, enviar el alta; si ya arrancó, la suscripción lo envía.
+	if !c.disableAutoPush && !c.isStarted() {
+		if rec, ok := c.state.Snapshot().Record(model.KindNode, inv.NodeID); ok {
+			c.wg.Add(1)
+			go func(pushRec model.Record) {
+				defer c.wg.Done()
+				c.PushRecords(c.baseCtx(), []model.Record{pushRec})
+			}(rec)
+		}
 	}
 
-	// N5: devolver nombre y dirección asignados, clave del clúster con su época y todos los registros.
+	// N5: leer época, nodo que rota y clave en una sola instantánea atómica.
+	epoch, rotatedBy, curKey := c.kr.Snapshot()
 	jResp := JoinResponse{
 		NodeID:    inv.NodeID,
 		URL:       inv.URL,
-		Epoch:     c.kr.Epoch(),
-		RotatedBy: c.kr.RotatedBy(),
-		Key:       base64.StdEncoding.EncodeToString(c.kr.CurrentKey()),
+		Epoch:     epoch,
+		RotatedBy: rotatedBy,
+		Key:       base64.StdEncoding.EncodeToString(curKey),
 		Records:   c.state.Snapshot().AllRecords(),
 	}
 	rawBody, err := json.Marshal(jResp)

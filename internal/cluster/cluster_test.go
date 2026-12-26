@@ -628,17 +628,19 @@ func TestEnvelopeRejectionAndReplay_C5_C6(t *testing.T) {
 	assertIdentical404(t, "emisor borrado", postRawEnvelope(t, n2, fromDeleted))
 }
 
-// TestClockSkewWarnings verifica C9: Date con >30s aviso warning, >60s aviso critical.
+// TestClockSkewWarnings verifica C9: TS del sobre válido con >30s aviso warning,
+// y Date en 404 con >60s aviso critical.
 func TestClockSkewWarnings_C9(t *testing.T) {
 	t.Parallel()
 	net, nodes, _ := newTestClusterNodes(t, "n1", "n2")
 	n1, n2 := nodes[0], nodes[1]
 	base := n1.clock.Now()
 
-	// Desvío de 45s -> warning.
+	// Desvío de 45s en el reloj real de n2 (TS del sobre) -> warning aunque Date sea exacta.
 	net.mu.Lock()
-	net.dateOverride["n2"] = base.Add(45 * time.Second)
+	net.dateOverride["n2"] = base
 	net.mu.Unlock()
+	n2.clock.Set(base.Add(45 * time.Second))
 	if err := n1.cl.SyncDigestPeer(context.Background(), "n2"); err != nil {
 		t.Fatalf("SyncDigestPeer: %v", err)
 	}
@@ -653,11 +655,11 @@ func TestClockSkewWarnings_C9(t *testing.T) {
 		t.Fatalf("esperaba aviso warning clock_skew, obtuve %+v", st.Warnings)
 	}
 
-	// Desvío de 75s incluso en 404 -> critical.
+	// Desvío de 75s en cabecera Date tras 404 -> critical.
 	net.mu.Lock()
 	net.dateOverride["n2"] = base.Add(75 * time.Second)
 	net.mu.Unlock()
-	n2.clock.Advance(75 * time.Second)
+	n2.clock.Set(base.Add(75 * time.Second))
 	_ = n1.cl.SyncDigestPeer(context.Background(), "n2")
 	st = n1.cl.Status()
 	foundCrit := false

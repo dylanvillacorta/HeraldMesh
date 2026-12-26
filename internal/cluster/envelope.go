@@ -39,6 +39,12 @@ const (
 	DefaultRotateRetryInterval = 5 * time.Second
 	// DefaultRotateMaxDuration es la ventana máxima de reparto de key_rotate (N11).
 	DefaultRotateMaxDuration = 2 * time.Minute
+	// DefaultPreviousKeyTTL es el tiempo mínimo de conservación de la clave anterior (N14).
+	DefaultPreviousKeyTTL = 3 * time.Minute
+	// MaxUnthrottledBodyBytes es el umbral de tamaño de cuerpo antes de esperar turno (C10: 1 MB).
+	MaxUnthrottledBodyBytes = 1 << 20
+	// MaxConcurrentLargeBodies es el máximo de cuerpos grandes o sin longitud simultáneos (C10).
+	MaxConcurrentLargeBodies = 4
 	// DefaultNotifyTimeout es el plazo del aviso de retiro al nodo quitado (N9).
 	DefaultNotifyTimeout = 3 * time.Second
 	// InviteTTL es el tiempo de validez de una invitación (especificacion.md 10).
@@ -406,11 +412,19 @@ func DecodeInviteCode(code string) (InviteCodePayload, []byte, error) {
 	return p, secret, nil
 }
 
-// replayCache recuerda los ID de petición vistos durante ReplayTTL (C6).
+// replayCache recuerda los ID de petición vistos durante ReplayTTL (C6)
+// con desalojo amortizado O(1) mediante una cola FIFO.
+type replayEntry struct {
+	id  string
+	exp time.Time
+}
+
 type replayCache struct {
 	mu      sync.Mutex
 	ttl     time.Duration
 	entries map[string]time.Time
+	order   []replayEntry
+	head    int
 }
 
 func newReplayCache(ttl time.Duration) *replayCache {
@@ -428,16 +442,25 @@ func (r *replayCache) checkAndRemember(id string, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	for r.head < len(r.order) && !now.Before(r.order[r.head].exp) {
+		e := r.order[r.head]
+		r.head++
+		if cur, ok := r.entries[e.id]; ok && !now.Before(cur) && cur.Equal(e.exp) {
+			delete(r.entries, e.id)
+		}
+	}
+	if r.head > 1024 && r.head*2 >= len(r.order) {
+		remaining := copy(r.order, r.order[r.head:])
+		clear(r.order[remaining:])
+		r.order = r.order[:remaining]
+		r.head = 0
+	}
+
 	if exp, exists := r.entries[id]; exists && now.Before(exp) {
 		return false
 	}
-	if len(r.entries) > 1024 {
-		for k, exp := range r.entries {
-			if !now.Before(exp) {
-				delete(r.entries, k)
-			}
-		}
-	}
-	r.entries[id] = now.Add(r.ttl)
+	exp := now.Add(r.ttl)
+	r.entries[id] = exp
+	r.order = append(r.order, replayEntry{id: id, exp: exp})
 	return true
 }

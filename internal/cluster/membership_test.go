@@ -355,7 +355,8 @@ func TestSimultaneousRemovals_N13(t *testing.T) {
 		_, n4InN1 := n1.cfg.Snapshot().NodeByID("n4")
 		_, n3InN2 := n2.cfg.Snapshot().NodeByID("n3")
 		_, n4InN2 := n2.cfg.Snapshot().NodeByID("n4")
-		if sameKey && !n3InN1 && !n4InN1 && !n3InN2 && !n4InN2 {
+		noPending := n1.cl.Status().Rotation == nil && n2.cl.Status().Rotation == nil
+		if sameKey && noPending && !n3InN1 && !n4InN1 && !n3InN2 && !n4InN2 {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -494,11 +495,19 @@ func TestCrashDuringRotationRecovery_N14(t *testing.T) {
 	if err := cl.RecoverIfNeeded(); err != nil {
 		t.Fatalf("N14: RecoverIfNeeded falló: %v", err)
 	}
-	if krLoaded.HasPrevious() {
-		t.Fatal("N14: tras completar el recifrado debe limpiarse la clave anterior")
+	if !krLoaded.HasPrevious() {
+		t.Fatal("N14: la clave anterior debe conservarse durante la ventana de 3 minutos aunque ya se haya recifrado")
 	}
 	if needs, _ := st2.NeedsReencrypt(); needs {
 		t.Fatal("N14: no deberían quedar registros sin recifrar")
+	}
+	// Tras vencer la ventana de 3 minutos desde la adopción, debe limpiarse.
+	krLoaded.SetPreviousAdoptedAt(time.Now().UTC().Add(-4 * time.Minute))
+	if err := cl.RecoverIfNeeded(); err != nil {
+		t.Fatalf("N14: segundo RecoverIfNeeded falló: %v", err)
+	}
+	if krLoaded.HasPrevious() {
+		t.Fatal("N14: tras completar el recifrado y vencer los 3 minutos debe limpiarse la clave anterior")
 	}
 }
 

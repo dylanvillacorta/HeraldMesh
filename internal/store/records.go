@@ -531,6 +531,19 @@ func (s *Store) ListInvites() ([]model.Invite, error) {
 	return out, nil
 }
 
+// DeleteUnusedInvites borra las invitaciones sin usar (p. ej. al reiniciar, N3).
+func (s *Store) DeleteUnusedInvites() error {
+	if s.IsReadOnly() {
+		return ErrReadOnly
+	}
+	_, err := s.db.Exec(`DELETE FROM invites WHERE used_at IS NULL`)
+	if err != nil {
+		err = fmt.Errorf("borrar invitaciones sin usar: %w", err)
+	}
+	s.trackDiskResult(err)
+	return err
+}
+
 // DeleteInvite borra las invitaciones pendientes de un nodo.
 func (s *Store) DeleteInvite(nodeID string) error {
 	if s.IsReadOnly() {
@@ -768,10 +781,13 @@ func (s *Store) NeedsReencrypt() (bool, error) {
 		return false, nil
 	}
 	var privEnc string
-	if err := s.db.QueryRow(`SELECT private_key_enc FROM local WHERE id = 1`).Scan(&privEnc); err == nil {
+	err := s.db.QueryRow(`SELECT private_key_enc FROM local WHERE id = 1`).Scan(&privEnc)
+	if err == nil {
 		if kr.NeedsReencrypt(privEnc) {
 			return true, nil
 		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("comprobar clave privada pendiente de recifrado: %w", err)
 	}
 	var count int
 	prefix := kr.CurrentKeyID() + ":%"

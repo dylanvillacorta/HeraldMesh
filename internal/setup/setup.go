@@ -11,7 +11,9 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -57,9 +59,9 @@ var (
 	// Semáforo global para limitar Argon2id a 2 cálculos simultáneos (P2).
 	argon2Sem = make(chan struct{}, 2)
 
-	// Hash ficticio precalculado para igualar tiempos ante usuarios inexistentes (P5).
-	dummyHashOnce sync.Once
-	dummyHash     string
+	// Hash Argon2id constante (m=65536, t=3, p=1) para igualar tiempos ante usuarios
+	// inexistentes desde el primer intento sin cálculo previo en ejecución (P5).
+	dummyArgon2Hash = "$argon2id$v=19$m=65536,t=3,p=1$AQIDBAUGBwgJCgsMDQ4PEA$ERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzA"
 )
 
 // GenerateCode genera un código inicial XXXX-XXXX sin caracteres ambiguos (P1).
@@ -144,15 +146,7 @@ func VerifyPassword(password, encodedHash string) (bool, error) {
 // DummyVerify ejecuta un cálculo Argon2id ficticio para igualar tiempos ante un
 // usuario inexistente (P5).
 func DummyVerify(password string) {
-	dummyHashOnce.Do(func() {
-		h, err := HashPassword("heraldmesh-dummy-password-value")
-		if err == nil {
-			dummyHash = h
-		}
-	})
-	if dummyHash != "" {
-		_, _ = VerifyPassword(password, dummyHash)
-	}
+	_, _ = VerifyPassword(password, dummyArgon2Hash)
 }
 
 func computeArgon2id(password, salt []byte, timeCost, memory uint32, threads uint8, keyLen uint32) []byte {
@@ -211,13 +205,14 @@ type JoinResult struct {
 
 // Options configura el gestor de asistente inicial.
 type Options struct {
-	DataDir      string
-	Logger       *slog.Logger
-	Now          func() time.Time
-	HTTPClient   *http.Client
-	MsgHandler   cluster.MessageHandler
-	Configured   bool
-	OnConfigured func(ConfiguredNode)
+	DataDir          string
+	Logger           *slog.Logger
+	Now              func() time.Time
+	HTTPClient       *http.Client
+	MsgHandler       cluster.MessageHandler
+	LifecycleContext context.Context
+	Configured       bool
+	OnConfigured     func(ConfiguredNode)
 }
 
 // Service gestiona el código inicial (P1) y los flujos de creación y unión.
@@ -227,10 +222,13 @@ type Service struct {
 	now          func() time.Time
 	httpClient   *http.Client
 	msgHandler   cluster.MessageHandler
+	lifecycleCtx context.Context
 	onConfigured func(ConfiguredNode)
+	stepHook     func(step string) error
 
 	mu         sync.Mutex
 	configured bool
+	inProgress bool
 	code       string
 	attempts   int
 }
@@ -248,7 +246,11 @@ func New(opts Options) (*Service, error) {
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = cluster.NewHTTPClient()
+	}
+	lifecycleCtx := opts.LifecycleContext
+	if lifecycleCtx == nil {
+		lifecycleCtx = context.Background()
 	}
 	s := &Service{
 		dataDir:      opts.DataDir,
@@ -256,6 +258,7 @@ func New(opts Options) (*Service, error) {
 		now:          nowFn,
 		httpClient:   httpClient,
 		msgHandler:   opts.MsgHandler,
+		lifecycleCtx: lifecycleCtx,
 		onConfigured: opts.OnConfigured,
 		configured:   opts.Configured,
 	}
@@ -298,6 +301,10 @@ func (s *Service) CurrentCode() string {
 func (s *Service) ValidateCode(input string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.validateCodeLocked(input)
+}
+
+func (s *Service) validateCodeLocked(input string) bool {
 	if s.configured || s.code == "" {
 		return false
 	}
@@ -313,19 +320,232 @@ func (s *Service) ValidateCode(input string) bool {
 	return false
 }
 
+func (s *Service) beginAttempt(code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configured || s.inProgress {
+		return ErrAlreadyConfigured
+	}
+	if !s.validateCodeLocked(code) {
+		return ErrInvalidSetupCode
+	}
+	s.inProgress = true
+	return nil
+}
+
+func (s *Service) finishAttempt(success bool) {
+	s.mu.Lock()
+	s.inProgress = false
+	if success {
+		s.configured = true
+		s.code = ""
+		s.attempts = 0
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) runStepHook(step string) error {
+	if s.stepHook != nil {
+		return s.stepHook(step)
+	}
+	return nil
+}
+
+func cleanupTempDBFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".heraldmesh.db.setup-") {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func removeDBWithSidecars(path string) {
+	_ = os.Remove(path)
+	_ = os.Remove(path + "-wal")
+	_ = os.Remove(path + "-shm")
+}
+
+// backupExistingClusterKey guarda una copia con la fecha en el nombre si existe
+// un cluster.key previo sin base de datos (S8).
+func backupExistingClusterKey(keyPath string, now time.Time) error {
+	if _, err := os.Stat(keyPath); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("comprobar cluster.key previo: %w", err)
+	}
+	backupPath := fmt.Sprintf("%s.%s.bak", keyPath, now.UTC().Format("20060102T150405.000000000Z"))
+	if err := os.Rename(keyPath, backupPath); err != nil {
+		return fmt.Errorf("respaldar cluster.key previo: %w", err)
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	df, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := df.Sync()
+	_ = df.Close()
+	return syncErr
+}
+
+// prepareAndInstall aplica S8: prepara la base en un archivo temporal, la vuelca,
+// respalda cualquier cluster.key previo sin base, guarda el nuevo cluster.key y
+// renombra la base temporal al final. Si algo falla antes del renombre, no queda
+// configurada y se puede repetir.
+func (s *Service) prepareAndInstall(nodeID string, kr *keyring.Keyring, priv []byte, local model.LocalState, records []model.Record) (ConfiguredNode, error) {
+	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
+		return ConfiguredNode{}, fmt.Errorf("crear directorio de datos: %w", err)
+	}
+	cleanupTempDBFiles(s.dataDir)
+
+	keyPath := filepath.Join(s.dataDir, keyring.FileName)
+	dbPath := filepath.Join(s.dataDir, store.DBFileName)
+
+	if err := s.runStepHook("open_tmp_db"); err != nil {
+		return ConfiguredNode{}, err
+	}
+	tmpFile, err := os.CreateTemp(s.dataDir, ".heraldmesh.db.setup-*")
+	if err != nil {
+		return ConfiguredNode{}, fmt.Errorf("crear archivo temporal para base de datos: %w", err)
+	}
+	tmpDBPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	_ = os.Remove(tmpDBPath)
+	renamed := false
+	defer func() {
+		if !renamed {
+			removeDBWithSidecars(tmpDBPath)
+		}
+	}()
+
+	stTmp, err := store.Open(store.Options{
+		Path:    tmpDBPath,
+		Keyring: kr,
+		Logger:  s.logger,
+		Now:     s.now,
+	})
+	if err != nil {
+		return ConfiguredNode{}, fmt.Errorf("abrir base temporal: %w", err)
+	}
+
+	if err := s.runStepHook("save_local"); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, err
+	}
+	if err := stTmp.SaveLocal(local); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, fmt.Errorf("guardar identidad local: %w", err)
+	}
+
+	if err := s.runStepHook("save_records"); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, err
+	}
+	if err := stTmp.SaveRecords(records); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, fmt.Errorf("guardar registros iniciales: %w", err)
+	}
+
+	if err := s.runStepHook("checkpoint_tmp_db"); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, err
+	}
+	if err := stTmp.Checkpoint(); err != nil {
+		_ = stTmp.Close()
+		return ConfiguredNode{}, err
+	}
+	if err := stTmp.Close(); err != nil {
+		return ConfiguredNode{}, fmt.Errorf("cerrar base temporal: %w", err)
+	}
+	_ = os.Remove(tmpDBPath + "-wal")
+	_ = os.Remove(tmpDBPath + "-shm")
+
+	if err := s.runStepHook("backup_key"); err != nil {
+		return ConfiguredNode{}, err
+	}
+	if err := backupExistingClusterKey(keyPath, s.now()); err != nil {
+		return ConfiguredNode{}, err
+	}
+
+	if err := s.runStepHook("save_key"); err != nil {
+		return ConfiguredNode{}, err
+	}
+	if err := kr.SaveFile(keyPath); err != nil {
+		return ConfiguredNode{}, fmt.Errorf("guardar cluster.key: %w", err)
+	}
+
+	if err := s.runStepHook("rename_db"); err != nil {
+		return ConfiguredNode{}, err
+	}
+	if err := os.Rename(tmpDBPath, dbPath); err != nil {
+		return ConfiguredNode{}, fmt.Errorf("mover base de datos final: %w", err)
+	}
+	renamed = true
+	if err := syncDir(s.dataDir); err != nil {
+		return ConfiguredNode{}, fmt.Errorf("sincronizar directorio de datos: %w", err)
+	}
+
+	st, err := store.Open(store.Options{
+		Path:    dbPath,
+		Keyring: kr,
+		Logger:  s.logger,
+		Now:     s.now,
+	})
+	if err != nil {
+		return ConfiguredNode{}, fmt.Errorf("abrir base de datos final: %w", err)
+	}
+	loaded, err := st.LoadRecords()
+	if err != nil {
+		_ = st.Close()
+		return ConfiguredNode{}, fmt.Errorf("cargar registros iniciales: %w", err)
+	}
+	cfgState := state.New(nodeID, st, loaded, s.now)
+	cl, err := cluster.New(cluster.Options{
+		NodeID:     nodeID,
+		Keyring:    kr,
+		KeyPath:    keyPath,
+		PrivateKey: priv,
+		State:      cfgState,
+		Store:      st,
+		HTTPClient: s.httpClient,
+		Logger:     s.logger,
+		Now:        s.now,
+		MsgHandler: s.msgHandler,
+	})
+	if err != nil {
+		_ = st.Close()
+		return ConfiguredNode{}, err
+	}
+	// Usar el contexto de ciclo de vida del proceso, no el de la petición HTTP.
+	cl.Start(s.lifecycleCtx)
+
+	return ConfiguredNode{
+		NodeID:     nodeID,
+		Keyring:    kr,
+		Store:      st,
+		State:      cfgState,
+		Cluster:    cl,
+		PrivateKey: priv,
+	}, nil
+}
+
 // Create inicializa un clúster nuevo (sirve también para un solo nodo),
 // persiste cluster.key y SQLite, y arranca el clúster sin reiniciar el proceso.
 func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, error) {
-	s.mu.Lock()
-	if s.configured {
-		s.mu.Unlock()
-		return CreateResult{}, ErrAlreadyConfigured
+	if err := s.beginAttempt(req.Code); err != nil {
+		return CreateResult{}, err
 	}
-	s.mu.Unlock()
-
-	if !s.ValidateCode(req.Code) {
-		return CreateResult{}, ErrInvalidSetupCode
-	}
+	success := false
+	defer func() { s.finishAttempt(success) }()
 
 	username := strings.TrimSpace(req.Username)
 	if username == "" || utf8.RuneCountInString(username) > 64 {
@@ -358,10 +578,6 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 	if err != nil {
 		return CreateResult{}, err
 	}
-	keyPath := filepath.Join(s.dataDir, keyring.FileName)
-	if err := kr.SaveFile(keyPath); err != nil {
-		return CreateResult{}, fmt.Errorf("guardar cluster.key: %w", err)
-	}
 	keyContent, err := kr.MarshalJSONBytes()
 	if err != nil {
 		return CreateResult{}, err
@@ -376,82 +592,44 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		return CreateResult{}, err
 	}
 
-	dbPath := filepath.Join(s.dataDir, store.DBFileName)
-	st, err := store.Open(store.Options{
-		Path:    dbPath,
-		Keyring: kr,
-		Logger:  s.logger,
-		Now:     s.now,
-	})
-	if err != nil {
-		return CreateResult{}, fmt.Errorf("abrir base de datos inicial: %w", err)
-	}
-	if err := st.SaveLocal(model.LocalState{
-		NodeID:        req.NodeID,
-		PrivateKeyEnc: privEnc,
-		HistoryDays:   model.DefaultHistoryDays,
-	}); err != nil {
-		_ = st.Close()
-		return CreateResult{}, fmt.Errorf("guardar identidad local: %w", err)
-	}
-
-	cfgState := state.New(req.NodeID, st, nil, s.now)
+	memState := state.New(req.NodeID, nil, nil, s.now)
 	nodeData := model.NodeData{
 		URL:       nodeURL,
 		PublicKey: base64.StdEncoding.EncodeToString(pub),
 		Enabled:   true,
 	}
-	if _, err := cfgState.PutLocal(model.KindNode, req.NodeID, nodeData, false); err != nil {
-		_ = st.Close()
-		return CreateResult{}, fmt.Errorf("guardar nodo inicial: %w", err)
+	nodeRec, err := memState.PutLocal(model.KindNode, req.NodeID, nodeData, false)
+	if err != nil {
+		return CreateResult{}, fmt.Errorf("preparar nodo inicial: %w", err)
 	}
-
 	adminID, err := model.GenerateID(model.KindAdmin)
 	if err != nil {
-		_ = st.Close()
 		return CreateResult{}, err
 	}
-	if _, err := cfgState.PutLocal(model.KindAdmin, adminID, model.AdminData{
+	adminRec, err := memState.PutLocal(model.KindAdmin, adminID, model.AdminData{
 		Username:     username,
 		PasswordHash: pwHash,
-	}, false); err != nil {
-		_ = st.Close()
-		return CreateResult{}, fmt.Errorf("guardar administrador inicial: %w", err)
+	}, false)
+	if err != nil {
+		return CreateResult{}, fmt.Errorf("preparar administrador inicial: %w", err)
 	}
 
-	cl, err := cluster.New(cluster.Options{
-		NodeID:     req.NodeID,
-		Keyring:    kr,
-		KeyPath:    keyPath,
-		PrivateKey: priv,
-		State:      cfgState,
-		Store:      st,
-		HTTPClient: s.httpClient,
-		Logger:     s.logger,
-		Now:        s.now,
-		MsgHandler: s.msgHandler,
-	})
+	node, err := s.prepareAndInstall(
+		req.NodeID,
+		kr,
+		priv,
+		model.LocalState{
+			NodeID:        req.NodeID,
+			PrivateKeyEnc: privEnc,
+			HistoryDays:   model.DefaultHistoryDays,
+		},
+		[]model.Record{nodeRec, adminRec},
+	)
 	if err != nil {
-		_ = st.Close()
 		return CreateResult{}, err
 	}
-	cl.Start(ctx)
 
-	node := ConfiguredNode{
-		NodeID:     req.NodeID,
-		Keyring:    kr,
-		Store:      st,
-		State:      cfgState,
-		Cluster:    cl,
-		PrivateKey: priv,
-	}
-
-	s.mu.Lock()
-	s.configured = true
-	s.code = ""
-	s.attempts = 0
-	s.mu.Unlock()
-
+	success = true
 	if s.onConfigured != nil {
 		s.onConfigured(node)
 	}
@@ -470,16 +648,11 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 
 // Join une un nodo sin configurar a un clúster existente usando un código de invitación (N4, N5, N6).
 func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResult, error) {
-	s.mu.Lock()
-	if s.configured {
-		s.mu.Unlock()
-		return JoinResult{}, ErrAlreadyConfigured
+	if err := s.beginAttempt(req.Code); err != nil {
+		return JoinResult{}, err
 	}
-	s.mu.Unlock()
-
-	if !s.ValidateCode(req.Code) {
-		return JoinResult{}, ErrInvalidSetupCode
-	}
+	success := false
+	defer func() { s.finishAttempt(success) }()
 
 	priv, pub, err := keyring.GenerateNodeKeyPair()
 	if err != nil {
@@ -494,78 +667,32 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResult, error)
 	if err != nil {
 		return JoinResult{}, err
 	}
-	keyPath := filepath.Join(s.dataDir, keyring.FileName)
-	if err := kr.SaveFile(keyPath); err != nil {
-		return JoinResult{}, fmt.Errorf("guardar cluster.key tras unión: %w", err)
-	}
 	privEnc, err := kr.Encrypt("local", priv)
 	if err != nil {
 		return JoinResult{}, err
 	}
 
-	dbPath := filepath.Join(s.dataDir, store.DBFileName)
-	st, err := store.Open(store.Options{
-		Path:    dbPath,
-		Keyring: kr,
-		Logger:  s.logger,
-		Now:     s.now,
-	})
+	node, err := s.prepareAndInstall(
+		jr.NodeID,
+		kr,
+		priv,
+		model.LocalState{
+			NodeID:        jr.NodeID,
+			PrivateKeyEnc: privEnc,
+			HistoryDays:   model.DefaultHistoryDays,
+		},
+		jr.Records,
+	)
 	if err != nil {
-		return JoinResult{}, fmt.Errorf("abrir base de datos tras unión: %w", err)
-	}
-	if err := st.SaveLocal(model.LocalState{
-		NodeID:        jr.NodeID,
-		PrivateKeyEnc: privEnc,
-		HistoryDays:   model.DefaultHistoryDays,
-	}); err != nil {
-		_ = st.Close()
-		return JoinResult{}, fmt.Errorf("guardar identidad local tras unión: %w", err)
-	}
-	if err := st.SaveRecords(jr.Records); err != nil {
-		_ = st.Close()
-		return JoinResult{}, fmt.Errorf("guardar configuración inicial tras unión: %w", err)
-	}
-
-	cfgState := state.New(jr.NodeID, st, jr.Records, s.now)
-	cl, err := cluster.New(cluster.Options{
-		NodeID:     jr.NodeID,
-		Keyring:    kr,
-		KeyPath:    keyPath,
-		PrivateKey: priv,
-		State:      cfgState,
-		Store:      st,
-		HTTPClient: s.httpClient,
-		Logger:     s.logger,
-		Now:        s.now,
-		MsgHandler: s.msgHandler,
-	})
-	if err != nil {
-		_ = st.Close()
 		return JoinResult{}, err
 	}
-	// N6: Start dispara config_digest de inmediato.
-	cl.Start(ctx)
 
-	node := ConfiguredNode{
-		NodeID:     jr.NodeID,
-		Keyring:    kr,
-		Store:      st,
-		State:      cfgState,
-		Cluster:    cl,
-		PrivateKey: priv,
-	}
-
-	s.mu.Lock()
-	s.configured = true
-	s.code = ""
-	s.attempts = 0
-	s.mu.Unlock()
-
+	success = true
 	if s.onConfigured != nil {
 		s.onConfigured(node)
 	}
 
-	rawNodes := cfgState.Snapshot().Nodes()
+	rawNodes := node.State.Snapshot().Nodes()
 	nodeIDs := make([]string, 0, len(rawNodes))
 	for _, nv := range rawNodes {
 		nodeIDs = append(nodeIDs, nv.Record.ID)

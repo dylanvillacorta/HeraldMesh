@@ -52,10 +52,22 @@ func (c *Cluster) Status() ClusterStatus {
 	c.mu.RLock()
 	removed := c.removed
 	historyDays := c.historyDays
+	keyPersistErr := c.keyPersistErr
+	reencryptErr := c.reencryptErr
+	pendingRot := make(map[string]bool)
 	var rotStatus *RotationStatus
 	if c.rotation != nil && (len(c.rotation.pending) > 0 || len(c.rotation.failed) > 0) {
 		rs := c.rotationSnapshotLocked(c.rotation)
 		rotStatus = &rs
+		for pid := range c.rotation.pending {
+			pendingRot[pid] = true
+		}
+	}
+	liveInvites := make(map[string]bool, len(c.inviteSecrets))
+	for _, entry := range c.inviteSecrets {
+		if entry.secretHash != "" && now.Before(entry.expiresAt) {
+			liveInvites[entry.secretHash] = true
+		}
 	}
 	peerCopy := make(map[string]peerState, len(c.peers))
 	for k, v := range c.peers {
@@ -141,8 +153,8 @@ func (c *Cluster) Status() ClusterStatus {
 					Message:  fmt.Sprintf("El reloj de %s está desviado más de 30 segundos (%d ms).", id, ps.clockSkewMs),
 				})
 			}
-			// N17: aviso cuando /health responde pero /sync da 404.
-			if ps.status == "unauthorized" {
+			// N17: aviso cuando /health responde pero /sync da 404 (excepto mientras tiene rotación pendiente).
+			if ps.status == "unauthorized" && !pendingRot[id] {
 				warnings = append(warnings, Warning{
 					Code:     "node_unauthorized",
 					Severity: "critical",
@@ -177,7 +189,8 @@ func (c *Cluster) Status() ClusterStatus {
 		if list, err := c.store.ListInvites(); err == nil {
 			nowStr := model.FormatTime(now)
 			for _, inv := range list {
-				if inv.ExpiresAt > nowStr {
+				// N3: mostrar solo invitaciones cuyo secreto sigue vivo en memoria.
+				if inv.ExpiresAt > nowStr && liveInvites[inv.SecretHash] {
 					invites = append(invites, InviteSummary{
 						NodeID:    inv.NodeID,
 						URL:       inv.URL,
@@ -203,12 +216,28 @@ func (c *Cluster) Status() ClusterStatus {
 				NodeID:   nil,
 				Message:  "La base de datos está en modo solo lectura; no se permiten cambios de configuración.",
 			})
-		} else if !ds.OK {
+		} else if !ds.OK || keyPersistErr != "" || reencryptErr != "" {
+			if diskView.OK {
+				diskView.OK = false
+				if keyPersistErr != "" {
+					e := keyPersistErr
+					diskView.Error = &e
+				} else if reencryptErr != "" {
+					e := reencryptErr
+					diskView.Error = &e
+				}
+			}
+			msg := "Error al escribir en disco; los mensajes siguen enviándose desde memoria."
+			if keyPersistErr != "" {
+				msg = "Error al guardar cluster.key; se reintentará automáticamente."
+			} else if reencryptErr != "" {
+				msg = "Error al recifrar datos tras rotación de clave; se reintentará automáticamente."
+			}
 			warnings = append(warnings, Warning{
 				Code:     "disk_error",
 				Severity: "critical",
 				NodeID:   nil,
-				Message:  "Error al escribir en disco; los mensajes siguen enviándose desde memoria.",
+				Message:  msg,
 			})
 		}
 	}
