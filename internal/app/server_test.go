@@ -200,3 +200,20 @@ func TestShutdownLeavesNoGoroutines(t *testing.T) {
 	http.DefaultClient.CloseIdleConnections()
 	eventually(t, "terminan las goroutines", func() bool { return runtime.NumGoroutine() <= before+2 })
 }
+
+// L12, N17: cuando el clúster ya se cerró, /sync corta la conexión en vez de responder el 404 que el
+// otro nodo interpretaría como una clave distinta. /health sigue respondiendo.
+func TestSyncAfterClusterStops(t *testing.T) {
+	t.Parallel()
+	n := newTestNode(t).start()
+	n.create("alfa")
+	n.app.node.Load().syncClosed.Store(true)
+	resp, err := http.Post(n.url()+"/sync", "application/json", strings.NewReader("{}"))
+	if err == nil {
+		resp.Body.Close()
+		t.Errorf("/sync respondió %d", resp.StatusCode)
+	}
+	if r := n.get("/health"); r.status != 200 {
+		t.Errorf("/health = %d", r.status)
+	}
+}
