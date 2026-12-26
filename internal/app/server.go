@@ -19,6 +19,9 @@ type Limits struct {
 	IdleTimeout       time.Duration
 	MaxHeaderBytes    int
 	MaxConns          int
+	// LargeBodyGrace es el margen inicial de un cuerpo grande de /sync (C10). Solo en el puerto
+	// público; 0 usa el de publicapi.
+	LargeBodyGrace time.Duration
 }
 
 // PublicLimits devuelve los límites del puerto abierto a internet. El cuerpo tiene 10 s para llegar

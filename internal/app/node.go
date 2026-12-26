@@ -22,16 +22,14 @@ import (
 	"github.com/dylanvillacorta/heraldmesh/internal/store"
 )
 
-// Reparto de los 25 segundos de L12. El motor usa hasta 10 s para los envíos en curso y 10 s para
-// ceder los pendientes.
-const (
-	engineStopBudget  = 21 * time.Second
-	clusterStopBudget = time.Second
-	storeStopBudget   = 2 * time.Second
-	serversStopBudget = time.Second
-	// ShutdownBudget es lo máximo que tarda Shutdown.
-	ShutdownBudget = engineStopBudget + clusterStopBudget + storeStopBudget + serversStopBudget
-)
+// stopBudgets reparte el tiempo del apagado entre sus partes.
+type stopBudgets struct{ engine, cluster, store, servers time.Duration }
+
+// defaultStopBudgets suma los 25 segundos de L12. El motor usa hasta 10 s para los envíos en curso y
+// otros 10 s para ceder los pendientes.
+var defaultStopBudgets = stopBudgets{
+	engine: 21 * time.Second, cluster: time.Second, store: 2 * time.Second, servers: time.Second,
+}
 
 // node es un nodo configurado y en marcha.
 type node struct {
@@ -181,16 +179,16 @@ func (n *node) serveSync(w http.ResponseWriter, r *http.Request) {
 
 // stop apaga el nodo en el orden de L12. Mientras el motor cede sus pendientes, el clúster sigue
 // atendiendo /sync. Cada paso tiene su tope: uno colgado no impide los siguientes.
-func (n *node) stop() {
-	ctx, cancel := context.WithTimeout(context.Background(), engineStopBudget)
+func (n *node) stop(budgets stopBudgets) {
+	ctx, cancel := context.WithTimeout(context.Background(), budgets.engine)
 	defer cancel()
-	n.step("motor de entrega", engineStopBudget, func() error { return n.engine.Shutdown(ctx) })
-	n.step("clúster", clusterStopBudget, func() error {
+	n.step("motor de entrega", budgets.engine, func() error { return n.engine.Shutdown(ctx) })
+	n.step("clúster", budgets.cluster, func() error {
 		n.syncClosed.Store(true)
 		n.cluster.Stop()
 		return nil
 	})
-	n.step("almacenamiento", storeStopBudget, func() error {
+	n.step("almacenamiento", budgets.store, func() error {
 		n.purge.stop()
 		return n.store.Close()
 	})

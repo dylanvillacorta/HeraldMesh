@@ -59,6 +59,7 @@ type App struct {
 	admin  *httpServer
 	errs   chan error
 
+	budgets stopBudgets
 	closing atomic.Bool
 	node    atomic.Pointer[node]
 	// mu ordena la llegada de un nodo desde el asistente con el apagado.
@@ -79,6 +80,7 @@ func New(opts Options) (*App, error) {
 		sender:     opts.Sender,
 		httpClient: opts.HTTPClient,
 		errs:       make(chan error, 1),
+		budgets:    defaultStopBudgets,
 	}
 	if a.logger == nil {
 		a.logger = slog.New(slog.DiscardHandler)
@@ -173,9 +175,10 @@ func (a *App) openPorts(configured bool) error {
 		return err
 	}
 	a.public, err = listen("público", a.opts.PublicAddr, publicapi.New(publicapi.Options{
-		Runtime: a.publicRuntime,
-		Logger:  a.logger,
-		Now:     a.now,
+		Runtime:        a.publicRuntime,
+		Logger:         a.logger,
+		Now:            a.now,
+		LargeBodyGrace: a.opts.PublicLimits.LargeBodyGrace,
 	}), a.opts.PublicLimits, a.logger)
 	if err != nil {
 		return err
@@ -201,7 +204,7 @@ func (a *App) onConfigured(cn setup.ConfiguredNode) {
 	a.node.Store(n)
 	a.mu.Unlock()
 	if late {
-		n.stop()
+		n.stop(a.budgets)
 		return
 	}
 	a.logger.Info("nodo configurado y en marcha", "node_id", cn.NodeID)
@@ -265,11 +268,11 @@ func (a *App) Shutdown() {
 		n := a.node.Load()
 		a.mu.Unlock()
 		if n != nil {
-			n.stop()
+			n.stop(a.budgets)
 		}
 		a.endLife()
 
-		ctx, cancel := context.WithTimeout(context.Background(), serversStopBudget)
+		ctx, cancel := context.WithTimeout(context.Background(), a.budgets.servers)
 		defer cancel()
 		var wg sync.WaitGroup
 		for _, s := range []*httpServer{a.public, a.admin} {
