@@ -351,34 +351,6 @@ func (c *scenarioCluster) setRoute(ctx context.Context, nodeID, tokenID, categor
 	return nil
 }
 
-func (c *scenarioCluster) allContainers() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([]string, 0, len(c.nodes)+1)
-	if c.fakesCont != "" {
-		out = append(out, c.fakesCont)
-	}
-	for _, n := range c.nodes {
-		out = append(out, n.container)
-	}
-	return out
-}
-
-func (c *scenarioCluster) saveAllLogs(ctx context.Context, scenario string) {
-	c.mu.Lock()
-	nodes := make([]*runningNode, 0, len(c.nodes))
-	for _, n := range c.nodes {
-		nodes = append(nodes, n)
-	}
-	c.mu.Unlock()
-	for _, n := range nodes {
-		if logs, err := c.env.logs(ctx, n.container); err == nil || logs != "" {
-			c.env.recordNodeLog(scenario+"/"+n.name, logs)
-		}
-	}
-	c.env.saveLogs(ctx, scenario, c.allContainers()...)
-}
-
 func (c *scenarioCluster) waitHealth(ctx context.Context, nodeID string) error {
 	c.mu.Lock()
 	n := c.nodes[nodeID]

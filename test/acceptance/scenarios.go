@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,9 +118,6 @@ func setupTwoNodes(ctx context.Context, env *dockerEnv, name string, secrets *se
 
 func scenarioA1(ctx context.Context, env *dockerEnv, repoRoot, workerPath string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "a1", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A1")
-	}
 	if err != nil {
 		return err
 	}
@@ -203,9 +201,6 @@ func scenarioA1(ctx context.Context, env *dockerEnv, repoRoot, workerPath string
 
 func scenarioA2(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "a2", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A2")
-	}
 	if err != nil {
 		return err
 	}
@@ -279,9 +274,6 @@ func scenarioA2(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, err := newScenarioCluster(ctx, env, "a3", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A3")
-	}
 	if err != nil {
 		return err
 	}
@@ -377,7 +369,7 @@ func scenarioA3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	if _, err := env.run(ctx, "kill", c.nodes["seed"].container); err != nil {
 		return fmt.Errorf("matar nodo seed para preservar WAL: %w", err)
 	}
-	if _, err := env.run(ctx, "rm", "-f", c.nodes["seed"].container); err != nil {
+	if err := env.removeContainer(ctx, c.nodes["seed"].container); err != nil {
 		return fmt.Errorf("eliminar nodo seed: %w", err)
 	}
 	if _, err := c.addNode(ctx, "ro", func(s *nodeSpec) {
@@ -418,9 +410,6 @@ func scenarioA3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA4(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, tokID, tok, _, err := setupTwoNodes(ctx, env, "a4", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A4")
-	}
 	if err != nil {
 		return err
 	}
@@ -494,9 +483,6 @@ func scenarioA4(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA5(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, _, destID, err := setupTwoNodes(ctx, env, "a5", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A5")
-	}
 	if err != nil {
 		return err
 	}
@@ -592,9 +578,6 @@ func scenarioA5(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, err := newScenarioCluster(ctx, env, "a6", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A6")
-	}
 	if err != nil {
 		return err
 	}
@@ -666,9 +649,6 @@ func scenarioA6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA7(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, _, _, err := setupTwoNodes(ctx, env, "a7", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A7")
-	}
 	if err != nil {
 		return err
 	}
@@ -795,9 +775,6 @@ func flipHexChar(s string) string {
 
 func scenarioA8(ctx context.Context, env *dockerEnv, repoRoot, workerPath string, secrets *secretRegistry) error {
 	c, _, _, _, err := setupTwoNodes(ctx, env, "a8", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A8")
-	}
 	if err != nil {
 		return err
 	}
@@ -834,9 +811,6 @@ func scenarioA8(ctx context.Context, env *dockerEnv, repoRoot, workerPath string
 
 func scenarioA9(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "a9", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A9")
-	}
 	if err != nil {
 		return err
 	}
@@ -925,9 +899,6 @@ func scenarioA9(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioA10(ctx context.Context, env *dockerEnv, repoRoot, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "a10", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "A10")
-	}
 	if err != nil {
 		return err
 	}
@@ -1073,9 +1044,6 @@ func scenarioA10(ctx context.Context, env *dockerEnv, repoRoot, _ string, secret
 
 func scenarioX1(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, err := newScenarioCluster(ctx, env, "x1", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X1")
-	}
 	if err != nil {
 		return err
 	}
@@ -1143,9 +1111,6 @@ func scenarioX1(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioX2(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, err := newScenarioCluster(ctx, env, "x2", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X2")
-	}
 	if err != nil {
 		return err
 	}
@@ -1222,9 +1187,6 @@ func scenarioX2(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioX3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, tokID, tok, _, err := setupTwoNodes(ctx, env, "x3", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X3")
-	}
 	if err != nil {
 		return err
 	}
@@ -1270,9 +1232,6 @@ func scenarioX3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioX4(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, err := newScenarioCluster(ctx, env, "x4", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X4")
-	}
 	if err != nil {
 		return err
 	}
@@ -1318,9 +1277,6 @@ func scenarioX4(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioX5(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "x5", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X5")
-	}
 	if err != nil {
 		return err
 	}
@@ -1360,9 +1316,6 @@ func scenarioX5(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 
 func scenarioX6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "x6", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X6")
-	}
 	if err != nil {
 		return err
 	}
@@ -1409,21 +1362,16 @@ func scenarioX6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 func scenarioX7(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, tok, _, err := setupTwoNodes(ctx, env, "x7", secrets)
 	if err != nil {
-		if c != nil {
-			c.saveAllLogs(ctx, "X7")
-		}
 		return err
 	}
 	// Registra también una contraseña de correo para comprobar que tampoco aparece en logs.
 	if _, err := c.createEmailDest(ctx, "n1", "SMTP X7", 465, "tls", "user-x7", "smtp-clave-secreta-x7", []string{"sec@lab.test"}); err != nil {
-		c.saveAllLogs(ctx, "X7")
 		return err
 	}
 	secretMsg := "secreto-no-loguear-x7"
 	secretTitle := "titulo-no-loguear-x7"
 	secretKey := "idemp-no-loguear-x7"
 	if st, _, d, err := c.publics["n1"].notify(ctx, tok, secretKey, map[string]any{"title": secretTitle, "message": secretMsg}); err != nil || (st != http.StatusOK && st != http.StatusAccepted) {
-		c.saveAllLogs(ctx, "X7")
 		return fmt.Errorf("POST X7: %d %v %s", st, err, string(d))
 	}
 	if err := waitUntil(ctx, 15*time.Second, 250*time.Millisecond, "entrega de mensaje X7", func() (bool, error) {
@@ -1438,11 +1386,21 @@ func scenarioX7(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 		}
 		return false, nil
 	}); err != nil {
-		c.saveAllLogs(ctx, "X7")
 		return err
 	}
-	c.saveAllLogs(ctx, "X7")
-	return checkLogsForSecrets(env.allNodeLogs(), secrets.all())
+	if err := env.captureLogs(ctx); err != nil {
+		return fmt.Errorf("guardar logs de X7: %w", err)
+	}
+	return env.checkNodeLogs(secrets.all())
+}
+
+// checkNodeLogs revisa los logs de todos los nodos creados en la ejecución; no puede pasar sin haber leído ninguno.
+func (d *dockerEnv) checkNodeLogs(secrets []string) error {
+	logs, err := d.store.read()
+	if err != nil {
+		return err
+	}
+	return checkLogsForSecrets(logs, secrets)
 }
 
 func checkLogsForSecrets(logsByNode map[string]string, secrets []string) error {
@@ -1524,9 +1482,6 @@ func configsEqual(ctx context.Context, a, b *apiClient) (bool, error) {
 
 func scenarioX8(ctx context.Context, env *dockerEnv, _, _ string, secrets *secretRegistry) error {
 	c, _, _, _, err := setupTwoNodes(ctx, env, "x8", secrets)
-	if c != nil {
-		defer c.saveAllLogs(ctx, "X8")
-	}
 	if err != nil {
 		return err
 	}
@@ -1550,6 +1505,11 @@ func scenarioX8(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				err1 = env.panicError(r, debug.Stack())
+			}
+		}()
 		st, _, d, err := c.admins["n1"].do(ctx, http.MethodPatch, "/api/clients/"+cl.ID, map[string]any{"name": "Desde N1"}, nil)
 		if err != nil || st != http.StatusOK {
 			err1 = fmt.Errorf("PATCH n1: %d %v %s", st, err, string(d))
@@ -1557,6 +1517,11 @@ func scenarioX8(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	}()
 	go func() {
 		defer wg.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				err2 = env.panicError(r, debug.Stack())
+			}
+		}()
 		st, _, d, err := c.admins["n2"].do(ctx, http.MethodPatch, "/api/clients/"+cl.ID, map[string]any{"name": "Desde N2"}, nil)
 		if err != nil || st != http.StatusOK {
 			err2 = fmt.Errorf("PATCH n2: %d %v %s", st, err, string(d))
