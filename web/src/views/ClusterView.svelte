@@ -357,13 +357,13 @@
       {#if showPrimaryRejoin}
         <button
           type="button"
-          class="btn btn-primary"
+          class="btn btn-warn"
           onclick={() => { rejoinInvite = ''; rejoinError = ''; rejoinFormError = ''; rejoinModalOpen = true; }}
         >
           Volver a unirse
         </button>
       {/if}
-      <button type="button" class="btn" class:btn-primary={!showPrimaryRejoin} onclick={openInviteModal}>
+      <button type="button" class="btn btn-primary" onclick={openInviteModal}>
         <Icon name="plus" size={16} />
         <span>Agregar nodo</span>
       </button>
@@ -501,7 +501,7 @@
                     {/if}
                   </div>
                 </td>
-                <td data-label="Dirección" class="wrap-cell">
+                <td data-label="Dirección" class="wrap-cell node-url-cell">
                   {#if node.url}
                     <span class="mono small">{node.url}</span>
                   {:else}
@@ -533,7 +533,7 @@
                   />
                 </td>
                 <td class="actions-cell">
-                  <div class="cluster-row">
+                  <div class="node-actions">
                     <button type="button" class="btn btn-sm" onclick={() => openEditNode(node)}>
                       Dirección
                     </button>
@@ -926,5 +926,25 @@
     font-weight: 600;
     font-size: 0.95rem;
     min-height: 28px;
+  }
+
+  .node-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  @media (min-width: 980px) {
+    .node-url-cell {
+      min-width: 175px;
+    }
+  }
+
+  @media (max-width: 780px) {
+    .node-actions {
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
   }
 </style>

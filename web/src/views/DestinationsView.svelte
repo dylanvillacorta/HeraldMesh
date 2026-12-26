@@ -296,11 +296,15 @@
       {#each destinations as dest (dest.id)}
         {@const result = testResults[dest.id]}
         <article class="panel panel-pad stack-sm">
-          <div class="spread-row align-start">
-            <div class="stack-sm min-w-0 dest-info">
+          <div class="dest-row">
+            <div class="stack-sm min-w-0">
               <div class="cluster-row">
                 <h2 class="wrap-anywhere">{dest.name}</h2>
-                <StatusBadge label={DESTINATION_TYPES[dest.type] ?? dest.type} tone="neutral" />
+                <StatusBadge
+                  label={DESTINATION_TYPES[dest.type] ?? dest.type}
+                  tone="neutral"
+                  icon={dest.type === 'telegram' ? 'destinations' : 'messages'}
+                />
                 <StatusBadge
                   label={dest.enabled ? 'Habilitado' : 'Deshabilitado'}
                   tone={dest.enabled ? 'ok' : 'warn'}
@@ -315,8 +319,7 @@
                     sin configurar
                   {/if}
                 {:else}
-                  SMTP: <code class="mono">{dest.config?.host}:{dest.config?.port}</code>
-                  ({EMAIL_SECURITY_LABELS[dest.config?.security] ?? dest.config?.security}) · De
+                  SMTP: <code class="mono">{dest.config?.host}:{dest.config?.port}</code> · {EMAIL_SECURITY_LABELS[dest.config?.security] ?? dest.config?.security} · De
                   <span class="mono">{dest.config?.from}</span> · Para:
                   {(dest.config?.to ?? []).join(', ')} · Contraseña:
                   {dest.secrets?.password?.set ? 'puesta' : 'sin contraseña'}
@@ -328,7 +331,7 @@
               </p>
             </div>
 
-            <div class="cluster-row">
+            <div class="dest-actions">
               <button
                 type="button"
                 class="btn btn-sm"
@@ -594,7 +597,28 @@
     gap: 0.75rem;
   }
 
-  .dest-info {
-    flex: 1 1 320px;
+  .dest-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: 0.75rem 1rem;
+  }
+
+  .dest-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  @media (max-width: 900px) {
+    .dest-row {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .dest-actions {
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
   }
 </style>

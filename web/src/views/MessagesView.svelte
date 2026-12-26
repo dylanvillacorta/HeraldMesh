@@ -35,6 +35,9 @@
   let lastUpdated = $state(null);
   let nowMs = $state(Date.now());
   let manualRefreshing = $state(false);
+  let filtersOpen = $state(
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 861px)').matches : true
+  );
 
   // Secuenciador para descartar respuestas obsoletas si cambian los filtros o el detalle abierto.
   let listSeq = 0;
@@ -47,6 +50,10 @@
   let detailError = $state('');
   let retrying = $state(false);
   let retryFeedback = $state('');
+
+  let activeFilterCount = $derived(
+    [filterStatus, filterClientId, filterDestinationId, appliedCategory].filter(Boolean).length
+  );
 
   let hasFilters = $derived(
     Boolean(filterStatus || filterClientId || filterDestinationId || appliedCategory || filterCategory.trim())
@@ -252,55 +259,65 @@
   </div>
 
   <!-- Filtros -->
-  <form class="panel panel-pad filter-bar" onsubmit={handleFilterSubmit}>
-    <div class="field">
-      <label for="msg-filter-status">Estado</label>
-      <select id="msg-filter-status" bind:value={filterStatus} onchange={() => loadMessages()}>
-        <option value="">Todos</option>
-        <option value="failed">Fallido</option>
-        <option value="partial">Parcial</option>
-        <option value="pending">Pendiente</option>
-        <option value="sent">Enviado</option>
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="msg-filter-client">Cliente</label>
-      <select id="msg-filter-client" bind:value={filterClientId} onchange={() => loadMessages()}>
-        <option value="">Todos</option>
-        {#each clients as c (c.id)}
-          <option value={c.id}>{c.name}</option>
-        {/each}
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="msg-filter-dest">Destino</label>
-      <select id="msg-filter-dest" bind:value={filterDestinationId} onchange={() => loadMessages()}>
-        <option value="">Todos</option>
-        {#each destinations as d (d.id)}
-          <option value={d.id}>{d.name}</option>
-        {/each}
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="msg-filter-cat">Categoría</label>
-      <input
-        id="msg-filter-cat"
-        type="search"
-        placeholder="Ej.: alertas"
-        bind:value={filterCategory}
-      />
-    </div>
-
-    <div class="filter-actions">
-      <button type="submit" class="btn btn-primary btn-sm">Filtrar</button>
-      {#if hasFilters}
-        <button type="button" class="btn btn-sm" onclick={clearFilters}>Limpiar</button>
+  <details class="panel filter-details" bind:open={filtersOpen}>
+    <summary class="filter-summary">
+      <span>Filtros</span>
+      {#if activeFilterCount > 0}
+        <span class="badge badge-pending">
+          {activeFilterCount} activo{activeFilterCount === 1 ? '' : 's'}
+        </span>
       {/if}
-    </div>
-  </form>
+    </summary>
+    <form class="filter-bar" onsubmit={handleFilterSubmit}>
+      <div class="field">
+        <label for="msg-filter-status">Estado</label>
+        <select id="msg-filter-status" bind:value={filterStatus} onchange={() => loadMessages()}>
+          <option value="">Todos</option>
+          <option value="failed">Fallido</option>
+          <option value="partial">Parcial</option>
+          <option value="pending">Pendiente</option>
+          <option value="sent">Enviado</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="msg-filter-client">Cliente</label>
+        <select id="msg-filter-client" bind:value={filterClientId} onchange={() => loadMessages()}>
+          <option value="">Todos</option>
+          {#each clients as c (c.id)}
+            <option value={c.id}>{c.name}</option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="msg-filter-dest">Destino</label>
+        <select id="msg-filter-dest" bind:value={filterDestinationId} onchange={() => loadMessages()}>
+          <option value="">Todos</option>
+          {#each destinations as d (d.id)}
+            <option value={d.id}>{d.name}</option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="msg-filter-cat">Categoría</label>
+        <input
+          id="msg-filter-cat"
+          type="search"
+          placeholder="Ej.: alertas"
+          bind:value={filterCategory}
+        />
+      </div>
+
+      <div class="filter-actions">
+        <button type="submit" class="btn btn-primary btn-sm">Filtrar</button>
+        {#if hasFilters}
+          <button type="button" class="btn btn-sm" onclick={clearFilters}>Limpiar</button>
+        {/if}
+      </div>
+    </form>
+  </details>
 
   {#if loadError}
     <div class="alert alert-error" role="alert">
@@ -491,11 +508,55 @@
 </Modal>
 
 <style>
+  .filter-summary {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 40px;
+    padding: 0.5rem 0.9rem;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.92rem;
+    color: var(--text);
+    list-style: none;
+  }
+
+  .filter-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .filter-summary::after {
+    content: '';
+    margin-left: auto;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-right: 2px solid var(--text-muted);
+    border-bottom: 2px solid var(--text-muted);
+    transform: rotate(-45deg);
+    transition: transform 0.15s ease;
+  }
+
+  .filter-details[open] .filter-summary::after {
+    transform: rotate(45deg);
+  }
+
+  .filter-details[open] .filter-summary {
+    border-bottom: 1px solid var(--border);
+  }
+
   .filter-bar {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
     gap: 0.75rem;
     align-items: end;
+    padding: 0.85rem 0.9rem;
+  }
+
+  @media (min-width: 861px) {
+    .filter-summary {
+      min-height: 36px;
+      padding: 0.35rem 0.9rem;
+    }
   }
 
   .filter-actions {

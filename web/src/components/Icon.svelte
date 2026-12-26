@@ -18,8 +18,13 @@
     <path d="M4 6h16v12H4z" />
     <path d="M4 7l8 6 8-6" />
   {:else if name === 'clients'}
-    <rect x="3" y="11" width="18" height="10" rx="2" />
-    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+    <circle cx="8" cy="15" r="4" />
+    <path d="M11 12l9-9" />
+    <path d="M16 7l3 3" />
+    <path d="M18 5l2 2" />
+  {:else if name === 'clock'}
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
   {:else if name === 'destinations'}
     <path d="M22 2L11 13" />
     <path d="M22 2l-7 20-4-9-9-4 20-7z" />

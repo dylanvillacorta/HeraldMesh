@@ -293,7 +293,7 @@
       {#each tokenGroups as group (group.category === '' ? '__default__' : group.category)}
         {@const isDefault = group.category === ''}
         {@const label = isDefault ? 'Por defecto' : group.category}
-        <article class="panel panel-pad stack-sm">
+        <article class="panel panel-pad stack-sm route-card">
           <div class="spread-row">
             <div class="cluster-row">
               <h2 class={isDefault ? 'wrap-anywhere' : 'mono wrap-anywhere'}>{label}</h2>

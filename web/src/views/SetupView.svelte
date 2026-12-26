@@ -198,8 +198,8 @@
         <button
           type="button"
           aria-pressed={mode === 'create'}
-          class="btn"
-          class:btn-primary={mode === 'create'}
+          class="mode-option"
+          class:active={mode === 'create'}
           onclick={() => { mode = 'create'; fieldErrors = {}; formError = ''; }}
         >
           Crear un clúster
@@ -207,8 +207,8 @@
         <button
           type="button"
           aria-pressed={mode === 'join'}
-          class="btn"
-          class:btn-primary={mode === 'join'}
+          class="mode-option"
+          class:active={mode === 'join'}
           onclick={() => { mode = 'join'; fieldErrors = {}; formError = ''; }}
         >
           Unirse a un clúster
@@ -325,7 +325,7 @@
           {#if busy}
             {mode === 'create' ? 'Creando clúster…' : 'Uniéndose al clúster…'}
           {:else}
-            {mode === 'create' ? 'Crear un clúster' : 'Unirse a un clúster'}
+            {mode === 'create' ? 'Crear clúster y continuar' : 'Unir este nodo'}
           {/if}
         </button>
       </form>
@@ -337,7 +337,35 @@
   .mode-switch {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.5rem;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-subtle);
+  }
+
+  .mode-option {
+    min-height: 40px;
+    padding: 0.4rem 0.7rem;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 0.9rem;
+    font-weight: 550;
+    cursor: pointer;
+  }
+
+  .mode-option:hover {
+    color: var(--text);
+  }
+
+  .mode-option.active {
+    background: var(--surface);
+    border-color: var(--accent);
+    color: var(--accent-soft-text);
+    font-weight: 650;
   }
 
   @media (max-width: 420px) {

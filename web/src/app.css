@@ -32,6 +32,10 @@
   --neutral-text: #354745;
   --neutral-border: #b8c7c5;
 
+  --pending-bg: #e4eff8;
+  --pending-text: #1d4b6e;
+  --pending-border: #96bcd9;
+
   --danger: #9e1f1f;
   --danger-hover: #7d1717;
   --danger-text: #ffffff;
@@ -78,6 +82,10 @@
     --neutral-bg: #1f2b2a;
     --neutral-text: #c2d4d2;
     --neutral-border: #3a4e4c;
+
+    --pending-bg: #142a3d;
+    --pending-text: #94c6ee;
+    --pending-border: #2c5b82;
 
     --danger: #a62323;
     --danger-hover: #8a1b1b;
@@ -229,6 +237,16 @@ pre,
   background: var(--error-bg);
 }
 
+.btn-warn {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.btn-warn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
 .btn-danger-solid {
   background: var(--danger);
   border-color: var(--danger);
@@ -255,6 +273,19 @@ pre,
   min-height: 40px;
   padding: 0.35rem 0.7rem;
   font-size: 0.87rem;
+}
+
+@media (min-width: 861px) and (pointer: fine) {
+  .data-table .btn,
+  .dest-list .btn,
+  .conflict-card .btn,
+  .client-head .btn,
+  .client-empty-tokens .btn,
+  .route-card .btn {
+    min-height: 32px;
+    padding: 0.25rem 0.6rem;
+    font-size: 0.84rem;
+  }
 }
 
 /* Formularios */
@@ -465,6 +496,12 @@ textarea[aria-invalid='true'] {
   color: var(--error-text);
 }
 
+.badge-pending {
+  background: var(--pending-bg);
+  border-color: var(--pending-border);
+  color: var(--pending-text);
+}
+
 /* Tablas responsivas */
 .table-wrap {
   width: 100%;
@@ -572,6 +609,11 @@ table.data-table td.wrap-cell {
 }
 
 .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  max-height: 100dvh;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -717,17 +759,22 @@ table.data-table td.wrap-cell {
   }
 
   .topbar-mobile-nav {
-    display: flex;
-    gap: 0.25rem;
-    overflow-x: auto;
-    padding: 0 0.6rem 0.5rem;
-    scrollbar-width: thin;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0.2rem;
+    padding: 0 0.35rem 0.45rem;
   }
 
   .topbar-mobile-nav .nav-link {
+    flex-direction: column;
+    justify-content: center;
+    gap: 0.15rem;
+    min-height: 48px;
+    padding: 0.3rem 0.15rem;
+    font-size: 0.72rem;
+    line-height: 1.15;
+    text-align: center;
     white-space: nowrap;
-    padding: 0.35rem 0.6rem;
-    font-size: 0.86rem;
   }
 
   .content {

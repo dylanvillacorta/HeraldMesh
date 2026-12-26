@@ -1,13 +1,13 @@
 export const MESSAGE_STATUS = {
   sent: { label: 'Enviado', tone: 'ok' },
-  pending: { label: 'Pendiente', tone: 'warn' },
+  pending: { label: 'Pendiente', tone: 'pending' },
   partial: { label: 'Parcial', tone: 'warn' },
   failed: { label: 'Fallido', tone: 'error' },
 };
 
 export const DELIVERY_STATUS = {
   sent: { label: 'Enviado', tone: 'ok' },
-  pending: { label: 'Pendiente', tone: 'warn' },
+  pending: { label: 'Pendiente', tone: 'pending' },
   failed: { label: 'Fallido', tone: 'error' },
 };
 
@@ -30,8 +30,8 @@ export const DESTINATION_TYPES = {
 };
 
 export const EMAIL_SECURITY_LABELS = {
-  tls: 'TLS directo (465)',
-  starttls: 'STARTTLS (587)',
+  tls: 'TLS directo',
+  starttls: 'STARTTLS',
   none: 'Sin cifrado',
 };
 
