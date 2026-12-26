@@ -158,21 +158,16 @@ type Store struct {
 	doneCh           chan struct{}
 }
 
-// DetectUnconfigured devuelve true si el directorio de datos está vacío o no
-// contiene ni heraldmesh.db ni cluster.key (S6).
+// DetectUnconfigured devuelve true si no existe heraldmesh.db (S6, S8).
+// Un archivo cluster.key sin base cuenta como nodo sin configurar (S8).
 func DetectUnconfigured(dataDir string) (bool, error) {
 	dbPath := filepath.Join(dataDir, DBFileName)
-	keyPath := filepath.Join(dataDir, keyring.FileName)
 	_, dbErr := os.Stat(dbPath)
-	_, keyErr := os.Stat(keyPath)
-	if errors.Is(dbErr, os.ErrNotExist) && errors.Is(keyErr, os.ErrNotExist) {
+	if errors.Is(dbErr, os.ErrNotExist) {
 		return true, nil
 	}
-	if dbErr != nil && !errors.Is(dbErr, os.ErrNotExist) {
+	if dbErr != nil {
 		return false, fmt.Errorf("comprobar %s: %w", dbPath, dbErr)
-	}
-	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
-		return false, fmt.Errorf("comprobar %s: %w", keyPath, keyErr)
 	}
 	return false, nil
 }
@@ -518,6 +513,18 @@ func (s *Store) DiskStatus() DiskStatus {
 		DirtyCount:   len(s.dirty) + len(s.dirtyRecords) + len(s.dirtyConflicts),
 		DroppedCount: s.droppedCount,
 	}
+}
+
+// Checkpoint vacía y trunca el WAL para que todo lo confirmado viva en el
+// archivo principal (necesario antes de renombrar una base temporal, S8).
+func (s *Store) Checkpoint() error {
+	if s.IsReadOnly() {
+		return ErrReadOnly
+	}
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("volcar WAL de SQLite: %w", err)
+	}
+	return nil
 }
 
 // Close vacía lo pendiente (mejor esfuerzo) y cierra la base de datos.
