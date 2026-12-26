@@ -3,7 +3,8 @@ package delivery
 import (
 	"context"
 	"errors"
-	"sort"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dylanvillacorta/heraldmesh/internal/channel"
@@ -77,153 +78,217 @@ func (e *Engine) GetMessage(id string) (model.Message, bool, error) {
 	return dbMsg, true, nil
 }
 
+// maxHistoryQueries acota las consultas a SQLite de una página. Si el filtro por estado
+// descarta más filas (el disco va muy por detrás de la memoria), la página sale más
+// corta y su cursor continúa donde se dejó de mirar.
+const maxHistoryQueries = 4
+
 // ListMessages devuelve una página del historial mezclando SQLite con el estado
 // vivo en memoria (contratos.md 2.5). Para cualquier mensaje presente en memoria
 // prevalece el estado de memoria, pero el contenido de los resúmenes (M14) se
-// toma de SQLite. La paginación y el filtro por estado no pierden ni repiten filas.
+// toma de SQLite. El trabajo depende del tamaño de la página, no de cuántos mensajes
+// haya en memoria, y la paginación no pierde ni repite filas.
 func (e *Engine) ListMessages(filter store.MessageFilter) ([]store.MessageListItem, *string, error) {
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 200 {
-		limit = 200
+	limit = min(limit, 200)
+
+	items, err := e.liveHistory(filter, limit+1)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		seen[it.ID] = true
 	}
 
+	// scanned es la última fila de SQLite que se miró; vacío si no queda ninguna más.
+	scanned := ""
+	if e.store != nil {
+		page := filter
+		page.Limit = min(limit+1, 200)
+		found := 0
+		for range maxHistoryQueries {
+			rows, next, err := e.store.ListMessages(page)
+			if err != nil {
+				return nil, nil, fmt.Errorf("leer el historial: %w", err)
+			}
+			for _, it := range e.overlayLive(rows, filter.Status) {
+				found++
+				if !seen[it.ID] {
+					seen[it.ID] = true
+					items = append(items, it)
+				}
+			}
+			scanned = ""
+			if next == nil {
+				break
+			}
+			scanned = *next
+			page.Before = scanned
+			if found > limit {
+				break
+			}
+		}
+	}
+	if scanned != "" {
+		// Entre lo anterior a esa fila puede haber mensajes que aún no se miraron.
+		items = slices.DeleteFunc(items, func(it store.MessageListItem) bool {
+			return isBeforeCursor(it.CreatedAt, it.ID, scanned)
+		})
+	}
+	slices.SortFunc(items, func(a, b store.MessageListItem) int {
+		return newestFirst(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
+	})
+	if len(items) > limit {
+		items = items[:limit]
+		last := items[limit-1]
+		scanned = last.CreatedAt + "|" + last.ID
+	}
+	if scanned == "" {
+		return items, nil, nil
+	}
+	return items, &scanned, nil
+}
+
+func newestFirst(createdA, idA, createdB, idB string) int {
+	if c := strings.Compare(createdB, createdA); c != 0 {
+		return c
+	}
+	return strings.Compare(idB, idA)
+}
+
+// liveHistory devuelve los mensajes más nuevos cuyo estado actual cumple el filtro y
+// que quizá SQLite todavía no tiene así, hasta max. Con el candado tomado solo copia
+// los elegidos.
+func (e *Engine) liveHistory(filter store.MessageFilter, max int) ([]store.MessageListItem, error) {
 	snap := e.state.Snapshot()
-	tokenClient := make(map[string]string)
+	clients := make(map[string]string)
 	clientOf := func(tokenID string) string {
-		cid, ok := tokenClient[tokenID]
+		cid, ok := clients[tokenID]
 		if !ok {
 			if tv, found := snap.TokenByID(tokenID); found {
 				cid = tv.Data.ClientID
 			}
-			tokenClient[tokenID] = cid
+			clients[tokenID] = cid
 		}
 		return cid
 	}
-
-	// Capturar instantánea de memoria (estado vivo + marca summary).
-	type memEntry struct {
-		item    store.MessageListItem
-		summary bool
+	matches := func(rec *msgRecord) bool {
+		m := &rec.msg
+		return (filter.Status == "" || string(m.Status()) == filter.Status) &&
+			(filter.Before == "" || isBeforeCursor(m.CreatedAt, m.ID, filter.Before)) &&
+			(filter.DestinationID == "" || hasDestination(m.Deliveries, filter.DestinationID)) &&
+			(filter.Category == "" || rec.summary || m.Category == filter.Category) &&
+			(filter.ClientID == "" || clientOf(m.TokenID) == filter.ClientID)
 	}
-	memAll := make(map[string]memEntry)
-	e.mu.Lock()
-	for _, rec := range e.msgs {
-		m := rec.msg.Clone()
-		memAll[m.ID] = memEntry{
-			item: store.MessageListItem{
-				ID:         m.ID,
-				CreatedAt:  m.CreatedAt,
-				ExpiresAt:  m.ExpiresAt,
-				TokenID:    m.TokenID,
-				Category:   m.Category,
-				Title:      m.Title,
-				Owner:      m.Owner,
-				Turn:       m.Turn,
-				Status:     string(m.Status()),
-				Deliveries: m.Deliveries,
-			},
-			summary: rec.summary,
+	var picked []*msgRecord
+	keepNewest := func(limit int) {
+		slices.SortFunc(picked, func(a, b *msgRecord) int {
+			return newestFirst(a.msg.CreatedAt, a.msg.ID, b.msg.CreatedAt, b.msg.ID)
+		})
+		if len(picked) > limit {
+			picked = picked[:limit]
 		}
 	}
-	e.mu.Unlock()
-
-	merged := make(map[string]store.MessageListItem)
-	var dbNext *string
-	if e.store != nil {
-		before := filter.Before
-		for {
-			dbItems, next, err := e.store.ListMessages(store.MessageFilter{
-				Status:        filter.Status,
-				ClientID:      filter.ClientID,
-				DestinationID: filter.DestinationID,
-				Category:      filter.Category,
-				Before:        before,
-				Limit:         limit,
-			})
-			if err != nil {
-				return nil, nil, err
+	pick := func(rec *msgRecord) {
+		if matches(rec) {
+			if picked = append(picked, rec); len(picked) >= 4*max {
+				keepNewest(max)
 			}
-			for _, it := range dbItems {
-				if me, inMem := memAll[it.ID]; inMem {
-					// El estado en memoria manda; conservar Title y Category de SQLite si es resumen.
-					mergedItem := me.item
-					if me.summary {
-						mergedItem.Title = it.Title
-						if mergedItem.Category == "" {
-							mergedItem.Category = it.Category
-						}
-					}
-					if filter.Status == "" || mergedItem.Status == filter.Status {
-						merged[it.ID] = mergedItem
-					}
-					continue
+		}
+	}
+
+	items, summaries := func() (items []store.MessageListItem, summaries []int) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, rec := range e.active {
+			pick(rec)
+		}
+		for id, rec := range e.staleSummaries {
+			if e.isPersisted(id) {
+				delete(e.staleSummaries, id)
+				continue
+			}
+			pick(rec)
+		}
+		if e.store == nil {
+			for _, rec := range e.msgs {
+				if rec.summary {
+					pick(rec)
 				}
-				merged[it.ID] = it
-			}
-			dbNext = next
-			if len(merged) >= limit+1 || dbNext == nil {
-				break
-			}
-			before = *dbNext
-		}
-	}
-
-	// Añadir los elementos de memoria que no estaban en dbItems (o cambiaron de estado).
-	for id, me := range memAll {
-		if _, already := merged[id]; already {
-			continue
-		}
-		item := me.item
-		if filter.Status != "" && item.Status != filter.Status {
-			continue
-		}
-		if filter.Before != "" && !isBeforeCursor(item.CreatedAt, item.ID, filter.Before) {
-			continue
-		}
-		if filter.DestinationID != "" && !hasDestination(item.Deliveries, filter.DestinationID) {
-			continue
-		}
-		if filter.ClientID != "" && clientOf(item.TokenID) != filter.ClientID {
-			continue
-		}
-		if me.summary && e.store != nil {
-			if dbMsg, found, err := e.store.GetMessage(id); err == nil && found {
-				item.Title = dbMsg.Title
-				item.Category = dbMsg.Category
 			}
 		}
-		if filter.Category != "" && item.Category != filter.Category {
-			continue
+		keepNewest(max)
+		for i, rec := range picked {
+			items = append(items, listItem(&rec.msg))
+			if rec.summary && e.store != nil {
+				summaries = append(summaries, i)
+			}
 		}
-		merged[id] = item
-	}
+		return items, summaries
+	}()
 
-	items := make([]store.MessageListItem, 0, len(merged))
-	for _, it := range merged {
-		items = append(items, it)
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].CreatedAt != items[j].CreatedAt {
-			return items[i].CreatedAt > items[j].CreatedAt
+	// El título y la categoría de un resumen solo están en SQLite (M14).
+	for _, i := range summaries {
+		m, found, err := e.store.GetMessage(items[i].ID)
+		if err != nil {
+			return nil, fmt.Errorf("leer el historial: %w", err)
 		}
-		return items[i].ID > items[j].ID
-	})
-
-	var next *string
-	if len(items) > limit {
-		items = items[:limit]
-		last := items[len(items)-1]
-		cur := last.CreatedAt + "|" + last.ID
-		next = &cur
-	} else if dbNext != nil && len(items) == limit {
-		last := items[len(items)-1]
-		cur := last.CreatedAt + "|" + last.ID
-		next = &cur
+		if found {
+			items[i].Title, items[i].Category = m.Title, m.Category
+		}
 	}
-	return items, next, nil
+	if filter.Category != "" {
+		items = slices.DeleteFunc(items, func(it store.MessageListItem) bool { return it.Category != filter.Category })
+	}
+	return items, nil
+}
+
+// overlayLive sustituye en una página de SQLite el estado de lo que está en memoria y
+// quita lo que ya no cumple el filtro por estado.
+func (e *Engine) overlayLive(rows []store.MessageListItem, status string) []store.MessageListItem {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := rows[:0]
+	for _, row := range rows {
+		if rec, ok := e.msgs[row.ID]; ok {
+			if rec.msg.CreatedAt != row.CreatedAt {
+				// M5: la fila es del mensaje anterior con esa clave, aún sin archivar.
+				continue
+			}
+			live := listItem(&rec.msg)
+			if rec.summary {
+				live.Title, live.Category = row.Title, row.Category
+			}
+			row = live
+		}
+		if status == "" || row.Status == status {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func listItem(m *model.Message) store.MessageListItem {
+	dels := make([]model.Delivery, len(m.Deliveries))
+	for i := range m.Deliveries {
+		dels[i] = m.Deliveries[i].Clone()
+	}
+	return store.MessageListItem{
+		ID:         m.ID,
+		CreatedAt:  m.CreatedAt,
+		ExpiresAt:  m.ExpiresAt,
+		TokenID:    m.TokenID,
+		Category:   m.Category,
+		Title:      m.Title,
+		Owner:      m.Owner,
+		Turn:       m.Turn,
+		Status:     string(m.Status()),
+		Deliveries: dels,
+	}
 }
 
 func hasDestination(dels []model.Delivery, destID string) bool {

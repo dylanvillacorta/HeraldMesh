@@ -136,6 +136,7 @@ type Store struct {
 	writeHook     func() error
 	reencryptHook func(step string) error
 	tempDir       string
+	deliveryTurn  string // expresión SQL del turno de cada entrega
 
 	// Cola de escritura en segundo plano (S1, S2, R10).
 	mu               sync.Mutex
@@ -375,6 +376,7 @@ func Open(opts Options) (*Store, error) {
 		logInterval:      logInt,
 		maxDirty:         maxDirty,
 		writeHook:        opts.WriteHook,
+		deliveryTurn:     "turn",
 		dirty:            make(map[string]model.Message),
 		dirtySeq:         make(map[string]uint64),
 		dirtyState:       make(map[string]model.Message),
@@ -415,6 +417,8 @@ func Open(opts Options) (*Store, error) {
 				_ = os.RemoveAll(tmpDir)
 			}
 			return nil, fmt.Errorf("%w: encontrada v%d, soportada hasta v%d", ErrFutureSchema, ver, LatestSchemaVersion)
+		} else if ver < deliveryTurnVersion {
+			s.deliveryTurn = messageTurnSQL
 		}
 		s.db = db
 		s.tempDir = tmpDir
@@ -470,6 +474,8 @@ func Open(opts Options) (*Store, error) {
 				_ = os.RemoveAll(tmpDir)
 			}
 			return nil, fmt.Errorf("%w: encontrada v%d, soportada hasta v%d", ErrFutureSchema, ver, LatestSchemaVersion)
+		} else if ver < deliveryTurnVersion {
+			s.deliveryTurn = messageTurnSQL
 		}
 		s.db = roDB
 		s.tempDir = tmpDir
@@ -705,6 +711,17 @@ func (s *Store) EnqueueArchiveAndReplace(oldID, archivedID string, newMsg model.
 	} else {
 		s.droppedCount++
 		overflow = true
+	}
+	// Un cambio de estado sin escribir del mensaje anterior no puede acabar en el nuevo,
+	// que hereda su ID (M5).
+	if st, ok := s.dirtyState[oldID]; ok {
+		delete(s.dirtyState, oldID)
+		delete(s.dirtyStateSeq, oldID)
+		st.ID = archivedID
+		markPendingExpired(&st, s.now().UTC())
+		s.nextSeq++
+		s.dirtyState[archivedID] = st
+		s.dirtyStateSeq[archivedID] = s.nextSeq
 	}
 	if !s.ensureDirtyCapacityLocked(newMsg.ID) {
 		overflow = true
@@ -1079,8 +1096,9 @@ func (s *Store) writeBatchTx(archives []pendingArchive, msgs, stateMsgs []model.
 	// Primero archivar claves vencidas (M5).
 	for _, a := range archives {
 		if a.snapshot != nil {
-			m := *a.snapshot
+			m := a.snapshot.Clone()
 			m.ID = a.archivedID
+			markPendingExpired(&m, s.now().UTC())
 			if err := s.upsertMessageTx(tx, m); err != nil {
 				return err
 			}
@@ -1194,6 +1212,21 @@ WHERE id = ?`,
 	return s.upsertDeliveriesTx(tx, m)
 }
 
+// markPendingExpired deja fallido con motivo caducado lo pendiente de un archivado (M5).
+func markPendingExpired(m *model.Message, now time.Time) {
+	reason := "caducado"
+	nowStr := model.FormatTime(now)
+	for i := range m.Deliveries {
+		d := &m.Deliveries[i]
+		if d.Status == model.DeliveryPending {
+			d.Status = model.DeliveryFailed
+			r := reason
+			d.LastError = &r
+			d.UpdatedAt = nowStr
+		}
+	}
+}
+
 func (s *Store) upsertDeliveriesTx(tx *sql.Tx, m model.Message) error {
 	for _, d := range m.Deliveries {
 		triedJSON, err := json.Marshal(nonNilStrings(d.TriedBy))
@@ -1201,16 +1234,18 @@ func (s *Store) upsertDeliveriesTx(tx *sql.Tx, m model.Message) error {
 			return fmt.Errorf("serializar tried_by: %w", err)
 		}
 		_, err = tx.Exec(`
-INSERT INTO deliveries (message_id, destination_id, status, attempts, next_at, last_error, tried_by, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO deliveries (message_id, destination_id, status, attempts, next_at, last_error, tried_by, updated_at, turn)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(message_id, destination_id) DO UPDATE SET
 	status=excluded.status,
 	attempts=excluded.attempts,
 	next_at=excluded.next_at,
 	last_error=excluded.last_error,
 	tried_by=excluded.tried_by,
-	updated_at=excluded.updated_at`,
-			m.ID, d.DestinationID, string(d.Status), d.Attempts, d.NextAt, d.LastError, string(triedJSON), d.UpdatedAt,
+	updated_at=excluded.updated_at,
+	turn=excluded.turn
+WHERE deliveries.status != 'sent' OR excluded.status = 'sent'`, // L10: sent es final
+			m.ID, d.DestinationID, string(d.Status), d.Attempts, d.NextAt, d.LastError, string(triedJSON), d.UpdatedAt, d.Turn,
 		)
 		if err != nil {
 			return fmt.Errorf("guardar entrega (%s, %s): %w", m.ID, d.DestinationID, err)
@@ -1243,15 +1278,22 @@ func archiveMessageTx(tx *sql.Tx, kr *keyring.Keyring, oldID, archivedID string)
 		}
 	}
 
+	// Si ya estaba archivado (otro nodo pudo enviarlo antes), se conserva: un choque de
+	// ID no puede dejar el lote fallando para siempre.
 	if _, err := tx.Exec(`
-INSERT INTO messages (id, token_id, idempotency_key, body_hash, payload_enc, category, owner, turn, lease_until, created_at, expires_at)
+INSERT OR IGNORE INTO messages (id, token_id, idempotency_key, body_hash, payload_enc, category, owner, turn, lease_until, created_at, expires_at)
 SELECT ?, token_id, idempotency_key, body_hash, ?, category, owner, turn, lease_until, created_at, expires_at
 FROM messages WHERE id = ?`, archivedID, payloadEnc, oldID); err != nil {
 		return fmt.Errorf("crear copia archivada %s: %w", archivedID, err)
 	}
+	// M5: lo que siguiera pendiente en el archivado queda fallido con motivo caducado.
 	if _, err := tx.Exec(`
-INSERT INTO deliveries (message_id, destination_id, status, attempts, next_at, last_error, tried_by, updated_at)
-SELECT ?, destination_id, status, attempts, next_at, last_error, tried_by, updated_at
+INSERT OR IGNORE INTO deliveries (message_id, destination_id, status, attempts, next_at, last_error, tried_by, updated_at, turn)
+SELECT ?, destination_id,
+       CASE WHEN status = 'pending' THEN 'failed' ELSE status END,
+       attempts, next_at,
+       CASE WHEN status = 'pending' THEN 'caducado' ELSE last_error END,
+       tried_by, updated_at, turn
 FROM deliveries WHERE message_id = ?`, archivedID, oldID); err != nil {
 		return fmt.Errorf("copiar entregas archivadas %s: %w", archivedID, err)
 	}
