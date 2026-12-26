@@ -24,6 +24,7 @@
   let session = $state(null);
   let knownNodeId = $state(null);
   let networkError = $state('');
+  let logoutError = $state('');
   let bootError = $state('');
   let currentView = $state(parseHash(window.location.hash));
   let loggingOut = $state(false);
@@ -31,6 +32,7 @@
   const api = createApiClient({
     onUnauthorized: () => {
       session = null;
+      logoutError = '';
       if (phase === 'app') {
         phase = 'login';
       }
@@ -89,14 +91,21 @@
   async function logout() {
     if (loggingOut) return;
     loggingOut = true;
+    logoutError = '';
     try {
       await api.post('/api/logout');
-    } catch {
-      // Cerrar sesión en el cliente igualmente.
-    } finally {
-      loggingOut = false;
       session = null;
       phase = 'login';
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        session = null;
+        phase = 'login';
+      } else {
+        const detail = err instanceof ApiError ? err.message : 'Error inesperado al cerrar la sesión.';
+        logoutError = `No se pudo cerrar la sesión; sigues dentro del panel. ${detail}`;
+      }
+    } finally {
+      loggingOut = false;
     }
   }
 
@@ -219,13 +228,25 @@
     </header>
 
     <div class="main-area">
-      {#if networkError}
+      {#if networkError && !logoutError}
         <div class="global-banner">
           <div class="alert alert-error" role="alert">
             <Icon name="error" size={16} />
             <div class="alert-body">{networkError}</div>
             <button type="button" class="btn btn-sm" onclick={() => window.location.reload()}>
               Reintentar
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if logoutError}
+        <div class="global-banner">
+          <div class="alert alert-error" role="alert">
+            <Icon name="error" size={16} />
+            <div class="alert-body">{logoutError}</div>
+            <button type="button" class="btn btn-sm" disabled={loggingOut} onclick={logout}>
+              {loggingOut ? 'Saliendo…' : 'Reintentar'}
             </button>
           </div>
         </div>

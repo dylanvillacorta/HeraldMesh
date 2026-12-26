@@ -737,6 +737,7 @@ table.data-table td.wrap-cell {
 @media (max-width: 860px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .sidebar {
