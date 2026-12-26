@@ -47,6 +47,7 @@ type peerState struct {
 	clockSkewMs    int64
 	configInSync   bool
 	rejoinRequired bool
+	provenAt       uint64 // valor de peerProofs en su última autenticación con la clave vigente
 }
 
 type inviteSecretEntry struct {
@@ -137,6 +138,7 @@ type Cluster struct {
 	mu               sync.RWMutex
 	privKey          []byte
 	peers            map[string]*peerState
+	peerProofs       uint64                       // autenticaciones de otros nodos; ordena rechazos y sobres válidos
 	inviteSecrets    map[string]inviteSecretEntry // joinKeyID -> secreto en memoria (N3, N4)
 	rotation         *activeRotation
 	removed          bool
@@ -532,7 +534,15 @@ func (c *Cluster) confirmPeerKey(nodeID, keyID string) {
 	if c.kr.CurrentKeyID() != keyID {
 		return
 	}
-	c.peerLocked(nodeID).rejoinRequired = false
+	ps := c.peerLocked(nodeID)
+	ps.rejoinRequired = false
+	c.peerProofs++
+	ps.provenAt = c.peerProofs
+	if ps.status == "unauthorized" {
+		// Comparte la clave, pero aún no se sabe si acepta lo que este nodo le envía.
+		ps.status = "unknown"
+		ps.lastError = ""
+	}
 	if c.rotation != nil {
 		delete(c.rotation.failed, nodeID)
 		delete(c.rotation.pending, nodeID)
