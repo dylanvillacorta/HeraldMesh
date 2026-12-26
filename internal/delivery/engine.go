@@ -2816,14 +2816,11 @@ func (e *Engine) finishHandoff(t handoffTarget, acceptedBy string) {
 	}
 	switch {
 	case acceptedBy != "" && incomingOwnershipWins(t.msg.Turn, acceptedBy, rec.msg.Turn, rec.msg.Owner):
-		learned := countTerminal(rec.msg.Deliveries) > countTerminal(t.msg.Deliveries)
+		// Lo que terminó mientras se cedía no iba en el mensaje entregado: sigue apuntado
+		// en donePending (L9).
 		e.setOwnerLocked(rec, acceptedBy, t.msg.Turn, now)
 		stampDeliveryTurns(&rec.msg)
 		rec.confirmCopy(acceptedBy)
-		if learned {
-			// Lo que terminó mientras se cedía no iba en el mensaje entregado (L9).
-			e.markDonePendingLocked(rec, []string{acceptedBy}, now)
-		}
 		e.persistRecordLocked(rec)
 	case t.forDisabled && acceptedBy == "" && rec.msg.Owner == e.self:
 		rec.disabledFallback = true
