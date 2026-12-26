@@ -182,6 +182,9 @@ func New(opts Options) (*Cluster, error) {
 	if startedAt.IsZero() {
 		startedAt = nowFn().UTC()
 	}
+	// C6: la hora de un sobre va en milisegundos. Sin truncar también esta, se rechazaría una petición
+	// enviada en el mismo milisegundo del arranque, como la primera copia de configuración tras unirse.
+	startedAt = startedAt.Truncate(time.Millisecond)
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
