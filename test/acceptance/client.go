@@ -218,6 +218,21 @@ func clearFakeBehavior(ctx context.Context, controlURL string) error {
 	return nil
 }
 
+// countFakeRules devuelve cuántas reglas de comportamiento quedan activas en los canales falsos.
+func countFakeRules(ctx context.Context, controlURL string) (int, error) {
+	var out struct {
+		Rules []json.RawMessage `json:"rules"`
+	}
+	status, err := newAPIClient(controlURL).doJSON(ctx, http.MethodGet, "/behavior", nil, &out)
+	if err != nil {
+		return 0, err
+	}
+	if status != http.StatusOK {
+		return 0, fmt.Errorf("GET /behavior devolvió %d", status)
+	}
+	return len(out.Rules), nil
+}
+
 func listFakeMessages(ctx context.Context, controlURL string) ([]fakeMessage, error) {
 	c := newAPIClient(controlURL)
 	var out struct {

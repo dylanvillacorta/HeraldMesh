@@ -106,6 +106,22 @@ test("startWorkerServer carga el Worker de la especificación y salta de nodo", 
       assert.equal(bad.status, 404, `esperaba 404 para ${p}`);
     }
 
+    // fetch normaliza la ruta; con http.request llega tal cual.
+    const rawStatus = (rawPath) =>
+      new Promise((resolve, reject) => {
+        const { hostname, port } = new URL(runner.url);
+        const req = http.request({ hostname, port, path: rawPath, method: "POST" }, (r) => {
+          r.resume();
+          r.on("end", () => resolve(r.statusCode));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+    assert.equal(await rawStatus("//notify"), 404);
+    assert.equal(await rawStatus("//x/notify"), 404, "la primera parte de la ruta no es un host");
+    assert.equal(await rawStatus("/notify/../api"), 404);
+    assert.equal(await rawStatus("/api/../notify"), 200);
+
     // Con n1 sano (200), ambos nodos sirven correctamente.
     n1Status = 200;
     const okRes = await clientFetch(`${runner.url}/notify`, {

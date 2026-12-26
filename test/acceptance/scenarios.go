@@ -305,7 +305,12 @@ func scenarioA3(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	if err := env.fillVolumeToFull(ctx, tmpfsVol); err != nil {
 		return fmt.Errorf("llenar volumen tmpfs /data: %w", err)
 	}
-	// Espera a que el nodo detecte y reporte disk.ok=false tras intentar escribir.
+	// Un nodo en reposo no escribe, así que no puede notar que el disco se llenó. Este mensaje provoca la
+	// primera escritura y ya debe enviarse con normalidad (S1).
+	if st, _, d, err := c.publics["n1"].notify(ctx, tok, "a3-first", map[string]any{"message": "a3-primera-escritura"}); err != nil || st != http.StatusOK {
+		return fmt.Errorf("primer POST con disco lleno: status=%d err=%v body=%s", st, err, string(d))
+	}
+	// S2: el nodo detecta el fallo de escritura y lo avisa.
 	if err := waitUntil(ctx, 20*time.Second, 250*time.Millisecond, "n1 reporte disk.ok=false", func() (bool, error) {
 		var cl struct {
 			Disk struct {
@@ -788,7 +793,7 @@ func scenarioA8(ctx context.Context, env *dockerEnv, repoRoot, workerPath string
 	}
 	defer stopWorker()
 
-	paths := []string{"/", "/api", "/api/setup", "/index.html", "/api/../api/setup", "/api/../notify", "//api", "//notify", "/API", "/api/Setup", "/Notify", "/NOTIFY", "/health/"}
+	paths := []string{"/", "/api", "/api/setup", "/index.html", "/api/../api/setup", "/notify/../api/setup", "/api/../notify", "//api", "//notify", "/API", "/api/Setup", "/Notify", "/NOTIFY", "/health/"}
 	for _, base := range []string{c.nodes["n1"].publicURL, c.nodes["n2"].publicURL, workerURL} {
 		isNode := base != workerURL
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
@@ -797,8 +802,14 @@ func scenarioA8(ctx context.Context, env *dockerEnv, repoRoot, workerPath string
 				if err != nil {
 					return fmt.Errorf("%s %s%s: %w", method, base, p, err)
 				}
-				if st != http.StatusNotFound {
-					return fmt.Errorf("%s %s%s esperaba 404, obtuvo %d", method, base, p, st)
+				want := http.StatusNotFound
+				if !isNode && method == http.MethodPost && p == "/api/../notify" {
+					// Cloudflare resuelve los «..» (RFC 3986) antes de llamar al Worker, que recibe
+					// /notify: sin token, 401. En el puerto de un nodo la misma ruta es 404.
+					want = http.StatusUnauthorized
+				}
+				if st != want {
+					return fmt.Errorf("%s %s%s esperaba %d, obtuvo %d", method, base, p, want, st)
 				}
 				if isNode && len(body) != 0 {
 					return fmt.Errorf("%s %s%s esperaba 404 sin cuerpo, obtuvo %q", method, base, p, string(body))
@@ -937,7 +948,7 @@ func scenarioA10(ctx context.Context, env *dockerEnv, repoRoot, _ string, secret
 	}
 
 	// Código caducado: ejecuta específicamente TestInviteExpired con reloj simulado.
-	cmd := exec.CommandContext(ctx, "go", "test", "-v", "-count=1", "-run", "^TestInviteExpired$", "./internal/setup/...")
+	cmd := exec.CommandContext(ctx, "go", "test", "-v", "-count=1", "-run", "^TestInviteExpired$", "./internal/cluster")
 	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -1319,7 +1330,9 @@ func scenarioX6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	if err != nil {
 		return err
 	}
-	if err := setFakeBehavior(ctx, c.controlURL, map[string]any{"channel": "telegram", "credential": "*", "mode": "hang"}); err != nil {
+	// Solo se cuelga el primer envío, el de n1. Si el canal siguiera colgado para n2, se mediría el plazo
+	// de 15 s de su envío (E1) y no la cesión.
+	if err := setFakeBehavior(ctx, c.controlURL, map[string]any{"channel": "telegram", "credential": "*", "mode": "hang", "count": 1}); err != nil {
 		return err
 	}
 	msg := "x6-ordenado"
@@ -1327,17 +1340,21 @@ func scenarioX6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	if st, _, d, err := c.publics["n1"].notify(ctx, tok, "x6-k1", map[string]any{"message": msg}); err != nil || st != http.StatusAccepted {
 		return fmt.Errorf("esperaba 202 antes de SIGTERM: %d %v %s", st, err, string(d))
 	}
+	if err := waitUntil(ctx, 5*time.Second, 50*time.Millisecond, "envío de n1 colgado en el canal", func() (bool, error) {
+		n, err := countFakeRules(ctx, c.controlURL)
+		return err == nil && n == 0, err
+	}); err != nil {
+		return err
+	}
 	stopAt := time.Now()
 	if _, err := env.run(ctx, "stop", "--time", "15", c.nodes["n1"].container); err != nil {
 		return err
 	}
+	stoppedAt := time.Now()
 	if _, _, exitCode, err := env.inspectContainer(ctx, c.nodes["n1"].container); err != nil {
 		return err
 	} else if exitCode != 0 {
 		return fmt.Errorf("n1 no cerró limpiamente tras SIGTERM: exitCode=%d", exitCode)
-	}
-	if err := clearFakeBehavior(ctx, c.controlURL); err != nil {
-		return err
 	}
 	if err := waitUntil(ctx, 29*time.Second, 300*time.Millisecond, "cesión tras apagado ordenado", func() (bool, error) {
 		msgs, err := listFakeMessages(ctx, c.controlURL)
@@ -1355,6 +1372,10 @@ func scenarioX6(ctx context.Context, env *dockerEnv, _, _ string, secrets *secre
 	}
 	if elapsed := time.Since(stopAt); elapsed >= 30*time.Second {
 		return fmt.Errorf("cesión tardó %s, debía ser menor a 30s", elapsed.Round(time.Second))
+	}
+	// L12: n1 cede antes de cerrarse, así que n2 lo envía enseguida, sin esperar al relevo.
+	if elapsed := time.Since(stoppedAt); elapsed > 5*time.Second {
+		return fmt.Errorf("n2 tardó %s en enviar tras cerrarse n1, debía ser menor a 5s", elapsed.Round(time.Millisecond))
 	}
 	return nil
 }
