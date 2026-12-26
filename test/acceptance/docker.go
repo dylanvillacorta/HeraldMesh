@@ -28,6 +28,7 @@ type dockerEnv struct {
 	containers  []string
 	networks    []string
 	volumes     []string
+	nodeLogs    map[string]string
 }
 
 func newDockerEnv(runID, image, fakesImage, logsDir string, keep bool) *dockerEnv {
@@ -38,7 +39,24 @@ func newDockerEnv(runID, image, fakesImage, logsDir string, keep bool) *dockerEn
 		fakesImage: fakesImage,
 		logsDir:    logsDir,
 		keep:       keep,
+		nodeLogs:   make(map[string]string),
 	}
+}
+
+func (d *dockerEnv) recordNodeLog(key, content string) {
+	d.mu.Lock()
+	d.nodeLogs[key] = content
+	d.mu.Unlock()
+}
+
+func (d *dockerEnv) allNodeLogs() map[string]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]string, len(d.nodeLogs))
+	for k, v := range d.nodeLogs {
+		out[k] = v
+	}
+	return out
 }
 
 func (d *dockerEnv) run(ctx context.Context, args ...string) (string, error) {
@@ -94,6 +112,51 @@ func (d *dockerEnv) createVolume(ctx context.Context, name string) (string, erro
 	d.volumes = append(d.volumes, full)
 	d.mu.Unlock()
 	return full, nil
+}
+
+func (d *dockerEnv) createTmpfsVolume(ctx context.Context, name, size string) (string, error) {
+	full := fmt.Sprintf("hm-%s-%s", d.runID, name)
+	if _, err := d.run(ctx,
+		"volume", "create",
+		"--driver", "local",
+		"--opt", "type=tmpfs",
+		"--opt", "device=tmpfs",
+		"--opt", "o=size="+size+",mode=1777",
+		"--label", "heraldmesh=true",
+		"--label", d.label,
+		full,
+	); err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	d.volumes = append(d.volumes, full)
+	d.mu.Unlock()
+	return full, nil
+}
+
+// fillVolumeToFull llena un volumen tmpfs compartido mediante un contenedor auxiliar y comprueba que no queda espacio.
+func (d *dockerEnv) fillVolumeToFull(ctx context.Context, volume string) error {
+	script := `set -e
+dd if=/dev/zero of=/vol/fill.bin bs=65536 2>/tmp/dd.err || true
+if ! grep -qi "no space left" /tmp/dd.err; then
+  cat /tmp/dd.err >&2
+  exit 1
+fi
+avail=$(df -k /vol | awk 'NR==2{print $4}')
+if [ "${avail:-1}" -gt 4 ]; then
+  echo "espacio libre inesperado en /vol: ${avail}K" >&2
+  exit 1
+fi`
+	_, err := d.run(ctx,
+		"run", "--rm",
+		"--label", "heraldmesh=true",
+		"--label", d.label,
+		"--user", "0",
+		"-v", volume+":/vol",
+		alpineImage,
+		"sh", "-c", script,
+	)
+	return err
 }
 
 func (d *dockerEnv) chownVolume(ctx context.Context, volume, owner string) error {

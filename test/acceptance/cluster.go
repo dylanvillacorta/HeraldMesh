@@ -61,7 +61,10 @@ type scenarioCluster struct {
 	mu         sync.Mutex
 }
 
-func newScenarioCluster(ctx context.Context, env *dockerEnv, name string) (*scenarioCluster, error) {
+func newScenarioCluster(ctx context.Context, env *dockerEnv, name string, secrets *secretRegistry) (*scenarioCluster, error) {
+	if secrets == nil {
+		secrets = &secretRegistry{}
+	}
 	certVol, err := env.createVolume(ctx, name+"-certs")
 	if err != nil {
 		return nil, err
@@ -100,7 +103,7 @@ func newScenarioCluster(ctx context.Context, env *dockerEnv, name string) (*scen
 		nodes:      map[string]*runningNode{},
 		admins:     map[string]*apiClient{},
 		publics:    map[string]*apiClient{},
-		secrets:    &secretRegistry{},
+		secrets:    secrets,
 	}, nil
 }
 
@@ -155,7 +158,9 @@ func (c *scenarioCluster) addNode(ctx context.Context, nodeID string, opts ...fu
 	c.chanNets[nodeID] = chanNet
 	c.nodes[nodeID] = n
 	c.admins[nodeID] = newAPIClient(n.adminURL)
-	c.publics[nodeID] = newAPIClient(n.publicURL)
+	pub := newAPIClient(n.publicURL)
+	pub.secrets = c.secrets
+	c.publics[nodeID] = pub
 	c.mu.Unlock()
 	return n, nil
 }
@@ -207,6 +212,9 @@ func (c *scenarioCluster) setupCreate(ctx context.Context, nodeID string) (strin
 	c.secrets.add(adminPass)
 	if keyFile, _, err := parseClusterKey([]byte(out.KeyFile.Content)); err == nil {
 		c.secrets.add(keyFile.Key)
+		if keyFile.Previous != nil {
+			c.secrets.add(*keyFile.Previous)
+		}
 	}
 	return out.KeyFile.Content, nil
 }
@@ -357,6 +365,17 @@ func (c *scenarioCluster) allContainers() []string {
 }
 
 func (c *scenarioCluster) saveAllLogs(ctx context.Context, scenario string) {
+	c.mu.Lock()
+	nodes := make([]*runningNode, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		nodes = append(nodes, n)
+	}
+	c.mu.Unlock()
+	for _, n := range nodes {
+		if logs, err := c.env.logs(ctx, n.container); err == nil || logs != "" {
+			c.env.recordNodeLog(scenario+"/"+n.name, logs)
+		}
+	}
 	c.env.saveLogs(ctx, scenario, c.allContainers()...)
 }
 
@@ -369,7 +388,9 @@ func (c *scenarioCluster) waitHealth(ctx context.Context, nodeID string) error {
 	}
 	c.mu.Lock()
 	c.admins[nodeID] = newAPIClient(n.adminURL)
-	c.publics[nodeID] = newAPIClient(n.publicURL)
+	pub := newAPIClient(n.publicURL)
+	pub.secrets = c.secrets
+	c.publics[nodeID] = pub
 	c.mu.Unlock()
 	return waitUntil(ctx, 25*time.Second, 250*time.Millisecond, "health tras reinicio de "+nodeID, func() (bool, error) {
 		status, _, err := httpGetStatus(ctx, n.publicURL+"/health", 3*time.Second)

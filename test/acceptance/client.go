@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -15,6 +18,7 @@ import (
 type apiClient struct {
 	baseURL string
 	http    *http.Client
+	secrets *secretRegistry
 }
 
 func newAPIClient(baseURL string) *apiClient {
@@ -77,6 +81,18 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, body any, o
 }
 
 func (c *apiClient) notify(ctx context.Context, token, idempKey string, payload any) (int, http.Header, []byte, error) {
+	if c.secrets != nil {
+		c.secrets.add(token)
+		c.secrets.add(idempKey)
+		if m, ok := payload.(map[string]any); ok {
+			if t, ok := m["title"].(string); ok {
+				c.secrets.add(t)
+			}
+			if msg, ok := m["message"].(string); ok {
+				c.secrets.add(msg)
+			}
+		}
+	}
 	headers := map[string]string{}
 	if token != "" {
 		headers["Authorization"] = "Bearer " + token
@@ -85,6 +101,43 @@ func (c *apiClient) notify(ctx context.Context, token, idempKey string, payload 
 		headers["Idempotency-Key"] = idempKey
 	}
 	return c.do(ctx, http.MethodPost, "/notify", payload, headers)
+}
+
+// rawHTTPRequest envía una petición HTTP/1.1 sin normalizar la ruta (conserva .., // y mayúsculas).
+func rawHTTPRequest(ctx context.Context, baseURL, method, rawPath string, timeout time.Duration) (int, []byte, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return 0, nil, err
+	}
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", u.Host)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer conn.Close()
+	if timeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(timeout))
+	}
+	var req strings.Builder
+	req.WriteString(method)
+	req.WriteByte(' ')
+	req.WriteString(rawPath)
+	req.WriteString(" HTTP/1.1\r\nHost: ")
+	req.WriteString(u.Host)
+	req.WriteString("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
+		return 0, nil, err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, body, nil
 }
 
 func httpGetStatus(ctx context.Context, url string, timeout time.Duration) (int, []byte, error) {

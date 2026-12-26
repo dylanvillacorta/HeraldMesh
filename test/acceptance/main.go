@@ -118,8 +118,14 @@ func main() {
 	}
 	sem := make(chan struct{}, workers)
 	results := make([]scenarioResult, len(selected))
+	globalSecrets := &secretRegistry{}
+	x7Idx := -1
 
 	for i, sc := range selected {
+		if sc.code == "X7" {
+			x7Idx = i
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, def scenarioDef) {
 			defer wg.Done()
@@ -140,6 +146,9 @@ func main() {
 			start := time.Now()
 			secrets := &secretRegistry{}
 			err := def.fn(ctx, env, repoRoot, workerPath, secrets)
+			for _, s := range secrets.all() {
+				globalSecrets.add(s)
+			}
 			res := scenarioResult{
 				Code:     def.code,
 				Desc:     def.desc,
@@ -158,6 +167,23 @@ func main() {
 		env.cleanup()
 		cleanupWorker()
 		os.Exit(130)
+	}
+
+	// X7 corre al final para revisar los logs de todos los nodos de todos los escenarios.
+	if x7Idx >= 0 {
+		def := selected[x7Idx]
+		start := time.Now()
+		err := def.fn(ctx, env, repoRoot, workerPath, globalSecrets)
+		res := scenarioResult{
+			Code:     def.code,
+			Desc:     def.desc,
+			OK:       err == nil,
+			Duration: time.Since(start).Round(100 * time.Millisecond).String(),
+		}
+		if err != nil {
+			res.Error = err.Error()
+		}
+		results[x7Idx] = res
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
