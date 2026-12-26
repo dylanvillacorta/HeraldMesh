@@ -398,18 +398,30 @@ func msgBytes(m model.Message) int {
 	return len(m.Title) + len(m.Message) + len(m.Category) + len(m.IdempotencyKey)
 }
 
+// newRecord deja sin crear los mapas del registro: con miles de mensajes esperando pesarían más que un
+// mensaje normal. Se crean al usarlos y setKey y dropKey los mantienen (S9).
 func (e *Engine) newRecord(m model.Message, now time.Time) *msgRecord {
 	return &msgRecord{
 		msg:         m.Clone(),
 		bytes:       msgBytes(m),
 		copyPeers:   make(map[string]bool),
-		consecTemp:  make(map[string]int),
-		resumes:     make(map[string]*channel.ResumeState),
-		inFlight:    make(map[string]bool),
-		executing:   make(map[string]bool),
-		donePending: make(map[string]time.Time),
 		lastLeaseAt: now,
 		heapIdx:     -1,
+	}
+}
+
+func setKey[V any](m *map[string]V, key string, v V) {
+	if *m == nil {
+		*m = make(map[string]V)
+	}
+	(*m)[key] = v
+}
+
+// dropKey borra key y suelta el mapa si queda vacío.
+func dropKey[V any](m *map[string]V, key string) {
+	delete(*m, key)
+	if len(*m) == 0 {
+		*m = nil
 	}
 }
 
@@ -481,8 +493,8 @@ func (e *Engine) setOwnerLocked(rec *msgRecord, owner string, turn int, now time
 	rec.handoffQueued = false
 	rec.disabledFallback = false
 	if !rec.summary {
-		rec.copyPeers = make(map[string]bool)
-		rec.consecTemp = make(map[string]int)
+		rec.copyPeers = nil
+		rec.consecTemp = nil
 	}
 	if owner == e.self {
 		stampDeliveryTurns(&rec.msg)
@@ -496,10 +508,7 @@ func (rec *msgRecord) confirmCopy(peer string) {
 	if peer == "" || rec.summary {
 		return
 	}
-	if rec.copyPeers == nil {
-		rec.copyPeers = make(map[string]bool)
-	}
-	rec.copyPeers[peer] = true
+	setKey(&rec.copyPeers, peer, true)
 }
 
 func (e *Engine) syncCountersLocked(rec *msgRecord) {
@@ -893,12 +902,12 @@ func (e *Engine) restoreContentLocked(rec *msgRecord, from model.Message) {
 	rec.msg.Category = from.Category
 	rec.bytes = msgBytes(rec.msg)
 	rec.summary = false
-	rec.resumes = make(map[string]*channel.ResumeState)
-	rec.consecTemp = make(map[string]int)
-	rec.inFlight = make(map[string]bool)
-	rec.executing = make(map[string]bool)
-	rec.copyPeers = make(map[string]bool)
-	rec.donePending = make(map[string]time.Time)
+	rec.resumes = nil
+	rec.consecTemp = nil
+	rec.inFlight = nil
+	rec.executing = nil
+	rec.copyPeers = nil
+	rec.donePending = nil
 	if e.staleSummaries[rec.msg.ID] == rec {
 		delete(e.staleSummaries, rec.msg.ID)
 	}
@@ -1477,7 +1486,7 @@ func (e *Engine) retry(id string, loaded *model.Message) (out model.Message, nee
 			d.LastError = nil
 			d.TriedBy = []string{}
 			d.UpdatedAt = nowStr
-			delete(rec.resumes, d.DestinationID)
+			dropKey(&rec.resumes, d.DestinationID)
 		}
 	}
 	e.setOwnerLocked(rec, e.self, rec.msg.Turn+1, now)
@@ -1556,7 +1565,7 @@ func (e *Engine) beginShutdown() (unsubscribe func()) {
 	}
 	for _, p := range e.pools {
 		for _, job := range p.queue {
-			delete(job.rec.inFlight, job.destID)
+			dropKey(&job.rec.inFlight, job.destID)
 		}
 		p.queue = nil
 	}
@@ -1940,7 +1949,7 @@ func (e *Engine) planDoneLocked(rec *msgRecord, v stepView) (wake time.Time) {
 		// Un nodo retirado o deshabilitado no va a confirmar: no puede retener el
 		// contenido en memoria (M14).
 		if !v.now.Before(deadline) || !slices.Contains(v.peers, p) {
-			delete(rec.donePending, p)
+			dropKey(&rec.donePending, p)
 		}
 	}
 	if len(rec.donePending) == 0 {
@@ -2083,12 +2092,9 @@ func (e *Engine) markDonePendingLocked(rec *msgRecord, peers []string, now time.
 	if rec.conflict || rec.summary || len(peers) == 0 {
 		return
 	}
-	if rec.donePending == nil {
-		rec.donePending = make(map[string]time.Time, len(peers))
-	}
 	dl := now.Add(e.cfg.DoneRetryWindow)
 	for _, p := range peers {
-		rec.donePending[p] = dl
+		setKey(&rec.donePending, p, dl)
 	}
 	rec.nextDoneAt = time.Time{}
 }
@@ -2107,7 +2113,7 @@ func (e *Engine) dispatchJobLocked(job sendJob) {
 			go e.destWorker(pool)
 		}
 	}
-	job.rec.inFlight[job.destID] = true
+	setKey(&job.rec.inFlight, job.destID, true)
 	pool.queue = append(pool.queue, job)
 	select {
 	case pool.notifyCh <- struct{}{}:
@@ -2152,12 +2158,12 @@ func (e *Engine) destWorker(pool *destPool) {
 		rec := job.rec
 		// M5: ignorar trabajos pertenecientes a un mensaje ya archivado/reemplazado.
 		if e.msgs[job.msgID] != rec {
-			delete(rec.inFlight, job.destID)
+			dropKey(&rec.inFlight, job.destID)
 			e.mu.Unlock()
 			continue
 		}
 		cancelAndRelease := func() {
-			delete(rec.inFlight, job.destID)
+			dropKey(&rec.inFlight, job.destID)
 			e.markDirtyLocked(rec)
 		}
 
@@ -2207,7 +2213,7 @@ func (e *Engine) destWorker(pool *destPool) {
 		dv, destOK := snap.DestinationByID(job.destID)
 		if !destOK || !dv.Data.Enabled {
 			failMissingDestination(&rec.msg.Deliveries[idx], now)
-			delete(rec.inFlight, job.destID)
+			dropKey(&rec.inFlight, job.destID)
 			e.localStatesChangedLocked(rec, e.enabledPeerIDs(), now)
 			e.mu.Unlock()
 			continue
@@ -2219,13 +2225,10 @@ func (e *Engine) destWorker(pool *destPool) {
 				clientName = cv.Data.Name
 			}
 		}
-		if rec.resumes == nil {
-			rec.resumes = make(map[string]*channel.ResumeState)
-		}
 		resume := rec.resumes[job.destID]
 		if resume == nil {
 			resume = &channel.ResumeState{}
-			rec.resumes[job.destID] = resume
+			setKey(&rec.resumes, job.destID, resume)
 		}
 		req := channel.Request{
 			MessageID:   rec.msg.ID,
@@ -2235,10 +2238,7 @@ func (e *Engine) destWorker(pool *destPool) {
 			Message:     rec.msg.Message,
 			Resume:      resume,
 		}
-		if rec.executing == nil {
-			rec.executing = make(map[string]bool)
-		}
-		rec.executing[job.destID] = true
+		setKey(&rec.executing, job.destID, true)
 		e.executingCount++
 		e.mu.Unlock()
 
@@ -2286,8 +2286,8 @@ func (e *Engine) applySendResult(job sendJob, title, message string, err error, 
 		}
 	}
 	rec := job.rec
-	delete(rec.executing, job.destID)
-	delete(rec.inFlight, job.destID)
+	dropKey(&rec.executing, job.destID)
+	dropKey(&rec.inFlight, job.destID)
 
 	// M5: el resultado pertenece al registro que se envió, aunque su ID sea ya de otro
 	// mensaje. Un éxito tardío se anota en el archivado.
@@ -2323,8 +2323,8 @@ func (e *Engine) applySendResult(job sendJob, title, message string, err error, 
 		if !e.markSentLocked(rec, job, now) {
 			return sendIgnored, 0
 		}
-		delete(rec.consecTemp, job.destID)
-		delete(rec.resumes, job.destID)
+		dropKey(&rec.consecTemp, job.destID)
+		dropKey(&rec.resumes, job.destID)
 		e.syncCountersLocked(rec)
 		e.persistRecordLocked(rec)
 		e.markDonePendingLocked(rec, peers, now)
@@ -2375,19 +2375,19 @@ func (e *Engine) applySendResult(job sendJob, title, message string, err error, 
 	if perm {
 		outcome = sendPermanent
 		d.Status = model.DeliveryFailed
-		delete(rec.consecTemp, job.destID)
-		delete(rec.resumes, job.destID)
+		dropKey(&rec.consecTemp, job.destID)
+		dropKey(&rec.resumes, job.destID)
 		e.markDonePendingLocked(rec, peers, now)
 	} else {
 		d.NextAt = model.FormatTime(now.Add(BackoffForAttempt(d.Attempts, retryAfter)))
-		if rec.consecTemp == nil {
-			rec.consecTemp = make(map[string]int)
+		if r := rec.resumes[job.destID]; r != nil && r.NextPart == 0 && len(r.Recipients) == 0 {
+			dropKey(&rec.resumes, job.destID) // no se llegó a enviar nada que haya que recordar
 		}
-		rec.consecTemp[job.destID]++
+		setKey(&rec.consecTemp, job.destID, rec.consecTemp[job.destID]+1)
 		// L6: tras 3 fallos temporales seguidos, ceder al siguiente nodo.
 		if rec.consecTemp[job.destID] >= e.cfg.HandoffThreshold && len(peers) > 0 {
 			rec.handoffQueued = true
-			rec.consecTemp[job.destID] = 0
+			dropKey(&rec.consecTemp, job.destID)
 		}
 	}
 	e.syncCountersLocked(rec)
@@ -2541,7 +2541,7 @@ func (e *Engine) execDone(target string, rec *msgRecord) {
 	whole := statesCurrent(&rec.msg)
 	asPut := whole && (superseded || !rec.copyPeers[target])
 	if countTerminal(sent) == 0 || (superseded && !whole) {
-		delete(rec.donePending, target)
+		dropKey(&rec.donePending, target)
 		e.mu.Unlock()
 		return
 	}
@@ -2580,7 +2580,7 @@ func (e *Engine) execDone(target string, rec *msgRecord) {
 	}
 	// L9: una confirmación solo vale para el turno y los estados que se enviaron.
 	if sameDeliveries(currentDeliveries(&rec.msg), sent) {
-		delete(rec.donePending, target)
+		dropKey(&rec.donePending, target)
 	} else {
 		rec.nextDoneAt = time.Time{}
 	}

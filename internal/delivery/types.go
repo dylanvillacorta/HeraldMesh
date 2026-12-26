@@ -15,11 +15,11 @@ const (
 	// DefaultMaxOwned es la capacidad de mensajes propios pendientes (M13).
 	DefaultMaxOwned = 10_000
 	// DefaultMaxOwnedBytes es la capacidad de memoria para mensajes propios (M13).
-	DefaultMaxOwnedBytes = 128 * 1024 * 1024
+	DefaultMaxOwnedBytes = 32 * 1024 * 1024
 	// DefaultMaxCopies es la capacidad de copias de otros nodos (M13).
 	DefaultMaxCopies = 20_000
 	// DefaultMaxCopiesBytes es la capacidad de memoria para copias (M13).
-	DefaultMaxCopiesBytes = 128 * 1024 * 1024
+	DefaultMaxCopiesBytes = 32 * 1024 * 1024
 	// DefaultMaxConcurrentPerDest es el máximo de envíos simultáneos por destino (E1).
 	DefaultMaxConcurrentPerDest = 4
 	// DefaultAttemptTimeout es el plazo por intento de envío hacia un destino (E1).
