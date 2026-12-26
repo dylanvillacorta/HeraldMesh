@@ -1305,14 +1305,16 @@ func TestQA2_11_HistoryPageCost(t *testing.T) {
 		}
 		return out
 	}
-	limit := 200 * time.Millisecond
+	limit, total := 200*time.Millisecond, 20_000
 	if raceEnabled {
-		limit *= 10 // el detector de carreras multiplica el tiempo de SQLite en Go puro
+		// El detector de carreras multiplica el tiempo de SQLite en Go puro: aquí solo se
+		// buscan carreras y consultas de más.
+		limit, total = 10*limit, 4_000
 	}
-	few, many := queriesWith(600, limit), queriesWith(20_000, limit)
+	few, many := queriesWith(600, limit), queriesWith(total, limit)
 	for name, n := range many {
 		if n != few[name] || n > 2 {
-			t.Errorf("%s: %d consultas con 20 000 mensajes y %d con 600", name, n, few[name])
+			t.Errorf("%s: %d consultas con %d mensajes y %d con 600", name, n, total, few[name])
 		}
 	}
 }
