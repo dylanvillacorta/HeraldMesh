@@ -32,7 +32,8 @@ Si el código y un documento difieren, se corrige el código. Lo que ningún doc
 | Go | `gofmt -l .` sin salida, `go vet ./...`, `go test ./...` |
 | Panel (`web/`) | `npm ci`, `npm test`, `npm run build` |
 | Worker (`deploy/worker/`) | `node --test` |
-| Todo | `go run ./test/acceptance` (necesita Docker) |
+| Aceptación | `go run ./test/acceptance` (necesita Docker) |
+| Todo, como en el CI | `scripts/verify.ps1` ([verificacion.md](docs/verificacion.md), sección 5) |
 
 `go test -race` necesita CGO; se ejecuta en CI o en un contenedor de Go con `gcc`.
 
@@ -57,4 +58,4 @@ Si el código y un documento difieren, se corrige el código. Lo que ningún doc
   cualquier orden de `wrangler deploy` o `cloudflared tunnel create`.
 - Artefactos del release, en `dist/` (ignorado por Git): binarios `linux/amd64` y `linux/arm64` en `.tar.gz`, paquete de
   despliegue en `.zip`, `SHA256SUMS` e imagen multiarquitectura cargada en el Docker local.
-- `scripts/release.ps1` construye los artefactos; `scripts/publish.ps1` publica y solo se ejecuta tras la aprobación.
+- `scripts/verify.ps1` comprueba el commit completo; `scripts/release.ps1` construye los artefactos; `scripts/publish.ps1` publica y solo se ejecuta tras la aprobación.

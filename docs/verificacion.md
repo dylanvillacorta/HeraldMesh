@@ -74,3 +74,24 @@ Además de los criterios:
 Comprueba, sin tocar la configuración: `/health` de cada nodo; 404 en `/`, `/api` y `/api/setup` en cada nodo y en el
 Worker; 401 con un token falso; y, con `-token`, un envío real de prueba por el Worker y por cada nodo, y la repetición
 con la misma clave. El token se puede pasar en `HERALDMESH_TOKEN` para que no quede en el historial de la consola.
+
+## 5. Verificación completa en local (`scripts/verify.ps1`)
+
+Hace en el equipo lo mismo que los cuatro trabajos del CI, para poder publicar aunque GitHub Actions no esté disponible:
+
+| Paso | Contenido |
+| :--- | :--- |
+| Go | `gofmt -l .`, `go vet ./...` y `go test -race ./...` en un contenedor `golang:1.27.5` |
+| Panel | `npm ci`, `npm test` y `npm run build` en `web/` |
+| Worker | `node --test` en `deploy/worker/` y en `test/worker-runner/` |
+| Aceptación | Construye `heraldmesh:dev` y ejecuta `go run ./test/acceptance` |
+
+- Los tres primeros corren a la vez; la aceptación, después, para que la carga del equipo no altere sus tiempos.
+- Exige un árbol de Git limpio: lo probado es un commit, no unos archivos sueltos.
+- Deja `dist/verificacion.json` con el commit, el ID de la imagen probada, la hora, y el resultado y la duración de cada
+  paso. Un paso que no se ejecutó figura como no ejecutado, nunca como correcto.
+- Sale con código distinto de 0 si algo falla o no se ejecuta.
+
+`scripts/publish.ps1` exige que los checks del PR estén en verde. Si GitHub no pudo ejecutarlos, solo continúa con el
+parámetro `-SinCI`, que además exige un `dist/verificacion.json` completo, correcto y del mismo commit que se publica. Un
+check que se ejecutó y falló nunca se puede saltar.
