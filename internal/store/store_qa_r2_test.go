@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,6 +153,148 @@ func TestQA2_ArchiveMarksPendingAsExpired_M5(t *testing.T) {
 	for _, pm := range pending {
 		if pm.ID == archivedID {
 			t.Fatalf("el mensaje archivado %s no debe aparecer en LoadPendingMessages", archivedID)
+		}
+	}
+}
+
+// S4, L4 y L10: una base anterior a la columna del turno se migra sin perder nada, y en
+// modo de solo lectura (S3) se lee igual aunque no se pueda migrar.
+func TestQA2_MigrationAddsDeliveryTurn_S4_L10(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		dbPath := filepath.Join(t.TempDir(), DBFileName)
+		kr := newTestKeyring(t)
+		payload, err := kr.Encrypt("m-v1", []byte(`{"title":"T","message":"M","category":"c"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", sqliteDSN(dbPath, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowStr := model.FormatTime(time.Now())
+		expires := model.FormatTime(time.Now().Add(24 * time.Hour))
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT '')`, nil},
+			{migrations[0].sql, nil},
+			{`INSERT INTO schema_migrations (version, name) VALUES (1, 'inicial')`, nil},
+			{`INSERT INTO messages (id, token_id, idempotency_key, body_hash, payload_enc, category, owner, turn, created_at, expires_at) VALUES ('m-v1', 'tk_1', 'k', 'h', ?, 'c', 'n1', 3, ?, ?)`, []any{payload, nowStr, expires}},
+			{`INSERT INTO deliveries (message_id, destination_id, status, next_at, updated_at) VALUES ('m-v1', 'ds_1', 'pending', ?, ?)`, []any{nowStr, nowStr}},
+		} {
+			if _, err := db.Exec(q.sql, q.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := Open(Options{Path: dbPath, Keyring: kr, ReadOnly: readOnly})
+		if err != nil {
+			t.Fatalf("abrir base v1 (solo lectura %v): %v", readOnly, err)
+		}
+		pending, err := st.LoadPendingMessages()
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("solo lectura %v: %d pendientes, err=%v", readOnly, len(pending), err)
+		}
+		m := pending[0]
+		if m.Message != "M" || m.Turn != 3 || len(m.Deliveries) != 1 || m.Deliveries[0].Turn != 3 {
+			t.Fatalf("solo lectura %v: mensaje leído %+v", readOnly, m)
+		}
+		want := LatestSchemaVersion
+		if readOnly {
+			want = 1
+		}
+		if got, err := schemaVersion(st.db); err != nil || got != want {
+			t.Fatalf("solo lectura %v: esquema v%d, se esperaba v%d (err=%v)", readOnly, got, want, err)
+		}
+		_ = st.Close()
+	}
+}
+
+// M5: al archivar un mensaje del que quedaba un cambio de estado sin escribir, ese cambio
+// es del archivado, no del nuevo que hereda su ID.
+func TestQA2_ArchiveKeepsUnwrittenStateApart_M5(t *testing.T) {
+	var blocked atomic.Bool
+	st, err := Open(Options{
+		Path: filepath.Join(t.TempDir(), DBFileName), Keyring: newTestKeyring(t),
+		WriteHook: func() error {
+			if blocked.Load() {
+				return errors.New("disco ocupado")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	created := time.Now().UTC().Add(-25 * time.Hour)
+	old := testMessage("m-state", "tk_1", model.FormatTime(created), model.DeliveryPending)
+	st.EnqueueMessage(old)
+	if err := st.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	blocked.Store(true)
+	sent := old.Clone()
+	sent.Deliveries[0].Status = model.DeliverySent
+	st.EnqueueMessageState(sent)
+
+	fresh := testMessage("m-state", "tk_1", model.FormatTime(time.Now()), model.DeliveryPending)
+	fresh.Message = "nuevo"
+	archivedID := model.ArchivedMessageID(old.ID, created)
+	st.EnqueueArchiveAndReplace(old.ID, archivedID, fresh)
+	blocked.Store(false)
+	if err := st.Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	arch, found, err := st.GetMessage(archivedID)
+	if err != nil || !found || arch.Status() != model.MessageSent {
+		t.Fatalf("archivado: found=%v err=%v %+v", found, err, arch.Deliveries)
+	}
+	got, found, err := st.GetMessage(fresh.ID)
+	if err != nil || !found || got.Message != "nuevo" || got.Status() != model.MessagePending {
+		t.Fatalf("nuevo: found=%v err=%v %+v", found, err, got)
+	}
+}
+
+// L10 y M5: en disco, un destino enviado no vuelve atrás, pero el mensaje nuevo que
+// reutiliza la clave empieza de cero. Un archivado repetido no atasca la escritura.
+func TestQA2_SentIsFinalOnDiskAndArchiveRepeats_L10_M5(t *testing.T) {
+	st := openTestStoreQA(t)
+	flush := func() {
+		t.Helper()
+		if err := st.Flush(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created := time.Now().UTC().Add(-25 * time.Hour)
+	old := testMessage("m-final", "tk_1", model.FormatTime(created), model.DeliverySent)
+	st.EnqueueMessage(old)
+	flush()
+	late := old.Clone()
+	late.Deliveries[0].Status = model.DeliveryFailed
+	st.EnqueueMessageState(late)
+	flush()
+	if m, _, err := st.GetMessage(old.ID); err != nil || m.Status() != model.MessageSent {
+		t.Fatalf("L10: el enviado pasó a %s (err=%v)", m.Status(), err)
+	}
+
+	archivedID := model.ArchivedMessageID(old.ID, created)
+	fresh := testMessage("m-final", "tk_1", model.FormatTime(time.Now()), model.DeliveryPending)
+	for round := range 2 {
+		st.EnqueueArchiveAndReplace(old.ID, archivedID, fresh)
+		flush()
+		pending, err := st.LoadPendingMessages()
+		if err != nil || len(pending) != 1 || pending[0].ID != fresh.ID {
+			t.Fatalf("ronda %d: el mensaje nuevo no quedó pendiente en disco: %+v (err=%v)", round, pending, err)
+		}
+		if m, found, err := st.GetMessage(archivedID); err != nil || !found || m.Status() != model.MessageSent {
+			t.Fatalf("ronda %d: archivado found=%v estado=%s err=%v", round, found, m.Status(), err)
 		}
 	}
 }
