@@ -28,25 +28,59 @@ func (e *Engine) QueueStats() QueueStats {
 	}
 }
 
-// GetMessage devuelve el detalle completo de un mensaje priorizando memoria sobre SQLite.
+// GetMessage devuelve el detalle completo de un mensaje priorizando memoria sobre
+// SQLite. Si en memoria solo queda un resumen (M14), toma el contenido de SQLite
+// y superpone el estado vivo de memoria.
 func (e *Engine) GetMessage(id string) (model.Message, bool, error) {
 	e.mu.Lock()
-	if rec, ok := e.msgs[id]; ok {
+	rec, ok := e.msgs[id]
+	if ok && !rec.summary {
 		cp := rec.msg.Clone()
 		e.mu.Unlock()
 		return cp, true, nil
 	}
+	var live model.Message
+	if ok {
+		live = rec.msg.Clone()
+	}
 	e.mu.Unlock()
 
 	if e.store == nil {
+		if ok {
+			return live, true, nil
+		}
 		return model.Message{}, false, nil
 	}
-	return e.store.GetMessage(id)
+
+	dbMsg, found, err := e.store.GetMessage(id)
+	if err != nil {
+		if ok {
+			return live, true, err
+		}
+		return model.Message{}, false, err
+	}
+	if !found {
+		if ok {
+			return live, true, nil
+		}
+		return model.Message{}, false, nil
+	}
+	if ok {
+		// Superponer el estado vivo (dueño, turno, vencimiento, entregas) sobre el contenido de SQLite.
+		dbMsg.Owner = live.Owner
+		dbMsg.Turn = live.Turn
+		if live.ExpiresAt != "" {
+			dbMsg.ExpiresAt = live.ExpiresAt
+		}
+		dbMsg.Deliveries = live.Deliveries
+	}
+	return dbMsg, true, nil
 }
 
 // ListMessages devuelve una página del historial mezclando SQLite con el estado
-// vivo en memoria (contratos.md 2.5). Para cualquier mensaje presente en memoria,
-// prevalece la versión en memoria.
+// vivo en memoria (contratos.md 2.5). Para cualquier mensaje presente en memoria
+// prevalece el estado de memoria, pero el contenido de los resúmenes (M14) se
+// toma de SQLite. La paginación y el filtro por estado no pierden ni repiten filas.
 func (e *Engine) ListMessages(filter store.MessageFilter) ([]store.MessageListItem, *string, error) {
 	limit := filter.Limit
 	if limit <= 0 {
@@ -56,78 +90,121 @@ func (e *Engine) ListMessages(filter store.MessageFilter) ([]store.MessageListIt
 		limit = 200
 	}
 
-	merged := make(map[string]store.MessageListItem)
-	if e.store != nil {
-		dbItems, _, err := e.store.ListMessages(store.MessageFilter{
-			ClientID:      filter.ClientID,
-			DestinationID: filter.DestinationID,
-			Category:      filter.Category,
-			Before:        filter.Before,
-			Limit:         limit,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, it := range dbItems {
-			merged[it.ID] = it
-		}
-	}
-
-	// Superponer todo lo que esté en memoria (si cumple filtros).
 	snap := e.state.Snapshot()
-	var tokenClient map[string]string
-	if filter.ClientID != "" {
-		tokenClient = make(map[string]string)
+	tokenClient := make(map[string]string)
+	clientOf := func(tokenID string) string {
+		cid, ok := tokenClient[tokenID]
+		if !ok {
+			if tv, found := snap.TokenByID(tokenID); found {
+				cid = tv.Data.ClientID
+			}
+			tokenClient[tokenID] = cid
+		}
+		return cid
 	}
 
+	// Capturar instantánea de memoria (estado vivo + marca summary).
+	type memEntry struct {
+		item    store.MessageListItem
+		summary bool
+	}
+	memAll := make(map[string]memEntry)
 	e.mu.Lock()
 	for _, rec := range e.msgs {
 		m := rec.msg.Clone()
-		item := store.MessageListItem{
-			ID:         m.ID,
-			CreatedAt:  m.CreatedAt,
-			ExpiresAt:  m.ExpiresAt,
-			TokenID:    m.TokenID,
-			Category:   m.Category,
-			Title:      m.Title,
-			Owner:      m.Owner,
-			Turn:       m.Turn,
-			Status:     string(m.Status()),
-			Deliveries: m.Deliveries,
+		memAll[m.ID] = memEntry{
+			item: store.MessageListItem{
+				ID:         m.ID,
+				CreatedAt:  m.CreatedAt,
+				ExpiresAt:  m.ExpiresAt,
+				TokenID:    m.TokenID,
+				Category:   m.Category,
+				Title:      m.Title,
+				Owner:      m.Owner,
+				Turn:       m.Turn,
+				Status:     string(m.Status()),
+				Deliveries: m.Deliveries,
+			},
+			summary: rec.summary,
 		}
-		if filter.Category != "" && item.Category != filter.Category {
+	}
+	e.mu.Unlock()
+
+	merged := make(map[string]store.MessageListItem)
+	var dbNext *string
+	if e.store != nil {
+		before := filter.Before
+		for {
+			dbItems, next, err := e.store.ListMessages(store.MessageFilter{
+				Status:        filter.Status,
+				ClientID:      filter.ClientID,
+				DestinationID: filter.DestinationID,
+				Category:      filter.Category,
+				Before:        before,
+				Limit:         limit,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, it := range dbItems {
+				if me, inMem := memAll[it.ID]; inMem {
+					// El estado en memoria manda; conservar Title y Category de SQLite si es resumen.
+					mergedItem := me.item
+					if me.summary {
+						mergedItem.Title = it.Title
+						if mergedItem.Category == "" {
+							mergedItem.Category = it.Category
+						}
+					}
+					if filter.Status == "" || mergedItem.Status == filter.Status {
+						merged[it.ID] = mergedItem
+					}
+					continue
+				}
+				merged[it.ID] = it
+			}
+			dbNext = next
+			if len(merged) >= limit+1 || dbNext == nil {
+				break
+			}
+			before = *dbNext
+		}
+	}
+
+	// Añadir los elementos de memoria que no estaban en dbItems (o cambiaron de estado).
+	for id, me := range memAll {
+		if _, already := merged[id]; already {
+			continue
+		}
+		item := me.item
+		if filter.Status != "" && item.Status != filter.Status {
+			continue
+		}
+		if filter.Before != "" && !isBeforeCursor(item.CreatedAt, item.ID, filter.Before) {
 			continue
 		}
 		if filter.DestinationID != "" && !hasDestination(item.Deliveries, filter.DestinationID) {
 			continue
 		}
-		if filter.ClientID != "" {
-			cid, ok := tokenClient[item.TokenID]
-			if !ok {
-				if tv, found := snap.TokenByID(item.TokenID); found {
-					cid = tv.Data.ClientID
-				}
-				tokenClient[item.TokenID] = cid
-			}
-			if cid != filter.ClientID {
-				continue
-			}
-		}
-		if filter.Before != "" && !isBeforeCursor(item.CreatedAt, item.ID, filter.Before) {
+		if filter.ClientID != "" && clientOf(item.TokenID) != filter.ClientID {
 			continue
 		}
-		merged[item.ID] = item
+		if me.summary && e.store != nil {
+			if dbMsg, found, err := e.store.GetMessage(id); err == nil && found {
+				item.Title = dbMsg.Title
+				item.Category = dbMsg.Category
+			}
+		}
+		if filter.Category != "" && item.Category != filter.Category {
+			continue
+		}
+		merged[id] = item
 	}
-	e.mu.Unlock()
 
 	items := make([]store.MessageListItem, 0, len(merged))
 	for _, it := range merged {
-		if filter.Status != "" && it.Status != filter.Status {
-			continue
-		}
 		items = append(items, it)
 	}
-
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].CreatedAt != items[j].CreatedAt {
 			return items[i].CreatedAt > items[j].CreatedAt
@@ -138,6 +215,10 @@ func (e *Engine) ListMessages(filter store.MessageFilter) ([]store.MessageListIt
 	var next *string
 	if len(items) > limit {
 		items = items[:limit]
+		last := items[len(items)-1]
+		cur := last.CreatedAt + "|" + last.ID
+		next = &cur
+	} else if dbNext != nil && len(items) == limit {
 		last := items[len(items)-1]
 		cur := last.CreatedAt + "|" + last.ID
 		next = &cur

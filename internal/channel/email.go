@@ -68,11 +68,28 @@ func (s *ShoutrrrSender) sendEmail(ctx context.Context, req Request) error {
 	defer cancel()
 
 	// E6: enviar destinatario por destinatario para distinguir exactamente
-	// entre errores temporales y definitivos dentro del mismo destino.
+	// entre errores temporales y definitivos dentro del mismo destino, y en el
+	// mismo nodo no repetir destinatarios enviados ni con error definitivo.
 	var tempErrs []string
 	var permErrs []string
 
 	for _, recipient := range cfgData.To {
+		if req.Resume != nil && req.Resume.Recipients != nil {
+			if st, done := req.Resume.Recipients[recipient]; done {
+				if st.Sent {
+					continue
+				}
+				if st.Permanent {
+					permErrs = append(permErrs, fmt.Sprintf("%s: %s", recipient, st.Error))
+					continue
+				}
+			}
+		}
+		if err := attemptCtx.Err(); err != nil {
+			tempErrs = append(tempErrs, fmt.Sprintf("%s: %s", recipient, sanitize(err.Error(), secrets)))
+			continue
+		}
+
 		smtpCfg := &smtpSvc.Config{
 			Host:            strings.TrimSpace(cfgData.Host),
 			Port:            uint16(cfgData.Port),
@@ -92,7 +109,14 @@ func (s *ShoutrrrSender) sendEmail(ctx context.Context, req Request) error {
 
 		svc := &smtpSvc.Service{}
 		if err := svc.Initialize(smtpCfg.GetURL(), noopLogger{}); err != nil {
-			permErrs = append(permErrs, fmt.Sprintf("%s: %s", recipient, sanitize(err.Error(), secrets)))
+			cleanMsg := sanitize(err.Error(), secrets)
+			if req.Resume != nil {
+				if req.Resume.Recipients == nil {
+					req.Resume.Recipients = make(map[string]RecipientState)
+				}
+				req.Resume.Recipients[recipient] = RecipientState{Permanent: true, Error: cleanMsg}
+			}
+			permErrs = append(permErrs, fmt.Sprintf("%s: %s", recipient, cleanMsg))
 			continue
 		}
 		if s.dialContext != nil {
@@ -101,6 +125,12 @@ func (s *ShoutrrrSender) sendEmail(ctx context.Context, req Request) error {
 
 		err := svc.SendContext(attemptCtx, req.Message, nil)
 		if err == nil {
+			if req.Resume != nil {
+				if req.Resume.Recipients == nil {
+					req.Resume.Recipients = make(map[string]RecipientState)
+				}
+				req.Resume.Recipients[recipient] = RecipientState{Sent: true}
+			}
 			continue
 		}
 
@@ -109,6 +139,12 @@ func (s *ShoutrrrSender) sendEmail(ctx context.Context, req Request) error {
 		if kind == ErrorTemporary {
 			tempErrs = append(tempErrs, fmt.Sprintf("%s: %s", recipient, cleanMsg))
 		} else {
+			if req.Resume != nil {
+				if req.Resume.Recipients == nil {
+					req.Resume.Recipients = make(map[string]RecipientState)
+				}
+				req.Resume.Recipients[recipient] = RecipientState{Permanent: true, Error: cleanMsg}
+			}
 			permErrs = append(permErrs, fmt.Sprintf("%s: %s", recipient, cleanMsg))
 		}
 	}

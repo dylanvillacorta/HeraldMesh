@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,10 +50,19 @@ func (e *SendError) IsPermanent() bool {
 	return e.Kind == ErrorPermanent
 }
 
-// ResumeState permite continuar un envío de Telegram en varias partes desde la
-// primera parte aún no enviada dentro del mismo nodo (E4).
+// RecipientState recuerda el resultado de un destinatario de correo dentro del
+// mismo nodo para no repetir enviados ni definitivos al reintentar (E6).
+type RecipientState struct {
+	Sent      bool
+	Permanent bool
+	Error     string
+}
+
+// ResumeState permite continuar un envío de Telegram en varias partes (E4) o de
+// correo con varios destinatarios (E6) dentro del mismo nodo.
 type ResumeState struct {
-	NextPart int
+	NextPart   int
+	Recipients map[string]RecipientState
 }
 
 // Request describe un intento de envío hacia un destino concreto.
@@ -243,10 +253,13 @@ func SplitTelegramUTF16(text string, limit int) []string {
 			remaining = remaining[cutLimit:]
 		}
 	}
-	if len(parts) == 0 {
-		return []string{""}
+	filtered := parts[:0]
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			filtered = append(filtered, p)
+		}
 	}
-	return parts
+	return filtered
 }
 
 // UTF16Len devuelve la longitud de s en unidades de código UTF-16.
@@ -309,10 +322,21 @@ func secretsForReq(req Request, extra ...string) []string {
 	out := make([]string, 0, len(extra)+4)
 	out = append(out, extra...)
 	if req.Destination.Secrets.BotToken != "" {
-		out = append(out, req.Destination.Secrets.BotToken)
+		tok := req.Destination.Secrets.BotToken
+		out = append(out, tok)
+		if enc := strings.ReplaceAll(tok, ":", "%3A"); enc != tok {
+			out = append(out, enc)
+		}
+		if q := url.QueryEscape(tok); q != tok {
+			out = append(out, q)
+		}
 	}
 	if req.Destination.Secrets.Password != "" {
-		out = append(out, req.Destination.Secrets.Password)
+		pw := req.Destination.Secrets.Password
+		out = append(out, pw)
+		if q := url.QueryEscape(pw); q != pw {
+			out = append(out, q)
+		}
 	}
 	if len(req.Title) >= 3 {
 		out = append(out, req.Title)

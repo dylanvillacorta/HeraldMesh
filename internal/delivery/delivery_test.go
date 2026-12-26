@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -179,9 +180,9 @@ func (c *simPeerClient) SendMsgPut(ctx context.Context, targetNodeID string, req
 	if err != nil {
 		return MsgPutResponse{}, err
 	}
-	resp, code := eng.HandleMsgPut(req)
+	resp, code := eng.HandleMsgPut(c.self, req)
 	if code != "" {
-		return resp, errors.New(code)
+		return resp, &PeerError{Code: code}
 	}
 	return resp, nil
 }
@@ -191,7 +192,7 @@ func (c *simPeerClient) SendMsgLease(ctx context.Context, targetNodeID string, r
 	if err != nil {
 		return MsgLeaseResponse{}, err
 	}
-	return eng.HandleMsgLease(req), nil
+	return eng.HandleMsgLease(c.self, req), nil
 }
 
 func (c *simPeerClient) SendMsgDone(ctx context.Context, targetNodeID string, req MsgDoneRequest) (MsgDoneResponse, error) {
@@ -199,7 +200,7 @@ func (c *simPeerClient) SendMsgDone(ctx context.Context, targetNodeID string, re
 	if err != nil {
 		return MsgDoneResponse{}, err
 	}
-	return eng.HandleMsgDone(req), nil
+	return eng.HandleMsgDone(c.self, req), nil
 }
 
 func (c *simPeerClient) SendMsgState(ctx context.Context, targetNodeID string, req MsgStateRequest) (MsgStateResponse, error) {
@@ -207,7 +208,7 @@ func (c *simPeerClient) SendMsgState(ctx context.Context, targetNodeID string, r
 	if err != nil {
 		return MsgStateResponse{}, err
 	}
-	return eng.HandleMsgState(req), nil
+	return eng.HandleMsgState(c.self, req), nil
 }
 
 type fakeSender struct {
@@ -263,8 +264,40 @@ func newMemStore() *memStore {
 func (m *memStore) EnqueueMessage(msg model.Message) {
 	m.mu.Lock()
 	m.enqueueHits++
+	if old, ok := m.msgs[msg.ID]; ok {
+		if exT, err1 := model.ParseTime(old.CreatedAt); err1 == nil {
+			if newT, err2 := model.ParseTime(msg.CreatedAt); err2 == nil {
+				diff := newT.Sub(exT)
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff >= 24*time.Hour {
+					aid := model.ArchivedMessageID(old.ID, exT)
+					old.ID = aid
+					m.archived[aid] = old
+				}
+			}
+		}
+	}
 	m.msgs[msg.ID] = msg.Clone()
 	m.mu.Unlock()
+}
+
+func (m *memStore) EnqueueMessageState(msg model.Message) {
+	m.mu.Lock()
+	if old, ok := m.msgs[msg.ID]; ok {
+		old.Owner = msg.Owner
+		old.Turn = msg.Turn
+		old.LeaseUntil = msg.LeaseUntil
+		old.ExpiresAt = msg.ExpiresAt
+		old.Deliveries = msg.Clone().Deliveries
+		m.msgs[msg.ID] = old
+	}
+	m.mu.Unlock()
+}
+
+func (m *memStore) IsMessagePersisted(id string) bool {
+	return m.failFlush == nil && m.blockFlush == nil
 }
 
 func (m *memStore) EnqueueArchiveAndReplace(oldID, archivedID string, newMsg model.Message) {
@@ -323,16 +356,49 @@ func (m *memStore) GetMessage(id string) (model.Message, bool, error) {
 func (m *memStore) ListMessages(filter store.MessageFilter) ([]store.MessageListItem, *string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
 	var out []store.MessageListItem
 	for _, msg := range m.msgs {
+		st := string(msg.Status())
+		if filter.Status != "" && st != filter.Status {
+			continue
+		}
+		if filter.Category != "" && msg.Category != filter.Category {
+			continue
+		}
+		if filter.DestinationID != "" && !hasDestination(msg.Deliveries, filter.DestinationID) {
+			continue
+		}
+		if filter.Before != "" && !isBeforeCursor(msg.CreatedAt, msg.ID, filter.Before) {
+			continue
+		}
 		out = append(out, store.MessageListItem{
 			ID: msg.ID, CreatedAt: msg.CreatedAt, ExpiresAt: msg.ExpiresAt,
 			TokenID: msg.TokenID, Category: msg.Category, Title: msg.Title,
-			Owner: msg.Owner, Turn: msg.Turn, Status: string(msg.Status()),
-			Deliveries: msg.Deliveries,
+			Owner: msg.Owner, Turn: msg.Turn, Status: st,
+			Deliveries: msg.Clone().Deliveries,
 		})
 	}
-	return out, nil, nil
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID > out[j].ID
+	})
+	var next *string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		cur := last.CreatedAt + "|" + last.ID
+		next = &cur
+	}
+	return out, next, nil
 }
 
 func (m *memStore) Flush(ctx context.Context) error {
@@ -481,7 +547,7 @@ func TestMixedResult422Partial_M9(t *testing.T) {
 			}
 			return nil
 		})
-		eng := New(Options{SelfNodeID: "n1", State: fix.state, Sender: sender})
+		eng := New(Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Sender: sender})
 		_ = eng.Start(context.Background())
 		defer func() { _ = eng.Shutdown(context.Background()) }()
 
@@ -507,7 +573,7 @@ func TestNotifyTimeout503AndClientCancel_M10(t *testing.T) {
 				return ctx.Err()
 			}
 		})
-		eng := New(Options{SelfNodeID: "n1", State: fix.state, Sender: sender})
+		eng := New(Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Sender: sender})
 		_ = eng.Start(context.Background())
 		defer func() { _ = eng.Shutdown(context.Background()) }()
 
@@ -572,10 +638,10 @@ func TestCapacityLimits_M13(t *testing.T) {
 				Deliveries: []model.Delivery{{DestinationID: fix.dest1ID, Status: model.DeliveryPending}},
 			}
 		}
-		if resp, code := eng.HandleMsgPut(MsgPutRequest{Message: mkCopy("c1")}); !resp.Stored || code != "" {
+		if resp, code := eng.HandleMsgPut("n2", MsgPutRequest{Message: mkCopy("c1")}); !resp.Stored || code != "" {
 			t.Fatalf("expected first copy stored, got %+v %q", resp, code)
 		}
-		if _, code := eng.HandleMsgPut(MsgPutRequest{Message: mkCopy("c2")}); code != PeerErrFull {
+		if _, code := eng.HandleMsgPut("n2", MsgPutRequest{Message: mkCopy("c2")}); code != PeerErrFull {
 			t.Fatalf("M13: expected full on second copy, got %q", code)
 		}
 	})
@@ -597,7 +663,7 @@ func TestDestinationIsolation_E1(t *testing.T) {
 			}
 			return nil
 		})
-		eng := New(Options{SelfNodeID: "n1", State: fix.state, Sender: sender})
+		eng := New(Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Sender: sender})
 		_ = eng.Start(context.Background())
 		defer func() {
 			close(hang)
@@ -648,7 +714,7 @@ func TestDisabledDestAndExpiry_E7_E8(t *testing.T) {
 		sender := newFakeSender(func(ctx context.Context, req channel.Request) error {
 			return &channel.SendError{Kind: channel.ErrorTemporary, Message: "down"}
 		})
-		eng := New(Options{SelfNodeID: "n1", State: fix.state, Sender: sender})
+		eng := New(Options{SelfNodeID: "n1", State: fix.state, Store: newMemStore(), Sender: sender})
 		_ = eng.Start(context.Background())
 		defer func() { _ = eng.Shutdown(context.Background()) }()
 
@@ -761,7 +827,7 @@ func TestPeerConflict409_L3(t *testing.T) {
 
 		// Sembrar conflicto en n2.
 		id := model.MessageID(fix.tokenID, "k-conf")
-		_, _ = e2.HandleMsgPut(MsgPutRequest{Message: model.Message{
+		_, _ = e2.HandleMsgPut("n1", MsgPutRequest{Message: model.Message{
 			ID: id, TokenID: fix.tokenID, IdempotencyKey: "k-conf",
 			BodyHash: model.BodyHash("", "distinto", ""), Owner: "n2", Turn: 0,
 			CreatedAt: model.FormatTime(time.Now()), ExpiresAt: model.FormatTime(time.Now().Add(time.Hour)),
@@ -843,7 +909,7 @@ func TestStartupSyncAndManualRetry_L11_L13(t *testing.T) {
 		e1 := New(Options{SelfNodeID: "n1", State: fix.state, Store: st1, Peers: net.peersFor("n1"), Sender: s1})
 		e2 := New(Options{SelfNodeID: "n2", State: fix.state, Peers: net.peersFor("n2"), Sender: newFakeSender(nil)})
 		// n2 ya envió el mensaje.
-		_, _ = e2.HandleMsgPut(MsgPutRequest{Message: model.Message{
+		_, _ = e2.HandleMsgPut("n1", MsgPutRequest{Message: model.Message{
 			ID: id, TokenID: fix.tokenID, IdempotencyKey: "k-l11",
 			BodyHash: model.BodyHash("", "hola", ""), Owner: "n2", Turn: 1,
 			CreatedAt: nowStr, ExpiresAt: model.FormatTime(time.Now().Add(time.Hour)),
@@ -866,8 +932,8 @@ func TestStartupSyncAndManualRetry_L11_L13(t *testing.T) {
 
 		// L13: reintento manual sobre un mensaje fallido.
 		permErr := "forbidden"
-		e1.HandleMsgDone(MsgDoneRequest{ID: id + "-f", Turn: 0})
-		_, _ = e1.HandleMsgPut(MsgPutRequest{Message: model.Message{
+		e1.HandleMsgDone("n2", MsgDoneRequest{ID: id + "-f", Turn: 0})
+		_, _ = e1.HandleMsgPut("n2", MsgPutRequest{Message: model.Message{
 			ID: "manual1", TokenID: fix.tokenID, IdempotencyKey: "k-man",
 			BodyHash: model.BodyHash("", "hola", ""), Owner: "n1", Turn: 0,
 			CreatedAt: nowStr, ExpiresAt: model.FormatTime(time.Now().Add(time.Hour)),

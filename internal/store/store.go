@@ -142,6 +142,8 @@ type Store struct {
 	nextSeq          uint64
 	dirty            map[string]model.Message
 	dirtySeq         map[string]uint64
+	dirtyState       map[string]model.Message
+	dirtyStateSeq    map[string]uint64
 	dirtyRecords     map[model.RecordKey]model.Record
 	dirtyRecordSeq   map[model.RecordKey]uint64
 	dirtyConflicts   map[string]model.Conflict
@@ -380,6 +382,8 @@ func Open(opts Options) (*Store, error) {
 		writeHook:        opts.WriteHook,
 		dirty:            make(map[string]model.Message),
 		dirtySeq:         make(map[string]uint64),
+		dirtyState:       make(map[string]model.Message),
+		dirtyStateSeq:    make(map[string]uint64),
 		dirtyRecords:     make(map[model.RecordKey]model.Record),
 		dirtyRecordSeq:   make(map[model.RecordKey]uint64),
 		dirtyConflicts:   make(map[string]model.Conflict),
@@ -586,6 +590,8 @@ func (s *Store) EnqueueMessage(msg model.Message) {
 		s.nextSeq++
 		s.dirty[msg.ID] = msg.Clone()
 		s.dirtySeq[msg.ID] = s.nextSeq
+		delete(s.dirtyState, msg.ID)
+		delete(s.dirtyStateSeq, msg.ID)
 		select {
 		case s.notifyCh <- struct{}{}:
 		default:
@@ -595,6 +601,61 @@ func (s *Store) EnqueueMessage(msg model.Message) {
 	if overflow {
 		s.recordDiskError(fmt.Errorf("cola de escritura llena (máximo %d)", s.maxDirty))
 	}
+}
+
+// EnqueueMessageState programa la actualización solo de estado (owner, turn,
+// lease_until, expires_at y deliveries) sin tocar payload_enc ni contenido (M14).
+// Si el mensaje completo sigue en cola dirty, actualiza sus campos de estado allí.
+func (s *Store) EnqueueMessageState(msg model.Message) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.nextSeq++
+	if full, ok := s.dirty[msg.ID]; ok {
+		full.Owner = msg.Owner
+		full.Turn = msg.Turn
+		full.LeaseUntil = msg.LeaseUntil
+		full.ExpiresAt = msg.ExpiresAt
+		full.Deliveries = msg.Clone().Deliveries
+		s.dirty[msg.ID] = full
+		s.dirtySeq[msg.ID] = s.nextSeq
+	} else {
+		cp := msg.Clone()
+		cp.Title = ""
+		cp.Message = ""
+		cp.Category = ""
+		s.dirtyState[msg.ID] = cp
+		s.dirtyStateSeq[msg.ID] = s.nextSeq
+	}
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+	s.mu.Unlock()
+}
+
+// IsMessagePersisted indica si no hay escrituras pendientes en memoria para id
+// y el disco está operativo y escribible (M14).
+func (s *Store) IsMessagePersisted(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readOnly || !s.diskOK {
+		return false
+	}
+	if _, ok := s.dirty[id]; ok {
+		return false
+	}
+	if _, ok := s.dirtyState[id]; ok {
+		return false
+	}
+	for _, a := range s.archives {
+		if a.oldID == id || a.archivedID == id {
+			return false
+		}
+	}
+	return true
 }
 
 // EnqueueArchiveAndReplace programa el archivado de oldID bajo archivedID y la
@@ -838,7 +899,7 @@ func (s *Store) EnqueueConflict(c model.Conflict) {
 
 func (s *Store) flushBatch() error {
 	s.mu.Lock()
-	if len(s.dirty) == 0 && len(s.archives) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 {
+	if len(s.dirty) == 0 && len(s.dirtyState) == 0 && len(s.archives) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 {
 		s.mu.Unlock()
 		return nil
 	}
@@ -847,6 +908,12 @@ func (s *Store) flushBatch() error {
 	for id, m := range s.dirty {
 		msgs = append(msgs, m.Clone())
 		msgSeqs[id] = s.dirtySeq[id]
+	}
+	stateMsgs := make([]model.Message, 0, len(s.dirtyState))
+	stateSeqs := make(map[string]uint64, len(s.dirtyState))
+	for id, m := range s.dirtyState {
+		stateMsgs = append(stateMsgs, m.Clone())
+		stateSeqs[id] = s.dirtyStateSeq[id]
 	}
 	recs := make([]model.Record, 0, len(s.dirtyRecords))
 	recSeqs := make(map[model.RecordKey]uint64, len(s.dirtyRecords))
@@ -884,7 +951,7 @@ func (s *Store) flushBatch() error {
 		}
 	}
 
-	err := s.writeBatchTx(archives, msgs, recs, conflicts)
+	err := s.writeBatchTx(archives, msgs, stateMsgs, recs, conflicts)
 	if err != nil {
 		s.recordDiskError(err)
 		return err
@@ -896,6 +963,12 @@ func (s *Store) flushBatch() error {
 		if curSeq, ok := s.dirtySeq[id]; ok && curSeq == seq {
 			delete(s.dirty, id)
 			delete(s.dirtySeq, id)
+		}
+	}
+	for id, seq := range stateSeqs {
+		if curSeq, ok := s.dirtyStateSeq[id]; ok && curSeq == seq {
+			delete(s.dirtyState, id)
+			delete(s.dirtyStateSeq, id)
 		}
 	}
 	for k, seq := range recSeqs {
@@ -915,7 +988,7 @@ func (s *Store) flushBatch() error {
 			delete(s.archives, a.archivedID)
 		}
 	}
-	if len(s.dirty) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 && len(s.archives) == 0 {
+	if len(s.dirty) == 0 && len(s.dirtyState) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 && len(s.archives) == 0 {
 		s.diskOK = true
 		s.diskErr = ""
 	}
@@ -935,7 +1008,7 @@ func (s *Store) trackDiskResult(err error) {
 		return
 	}
 	s.mu.Lock()
-	if !s.readOnly && len(s.dirty) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 && len(s.archives) == 0 {
+	if !s.readOnly && len(s.dirty) == 0 && len(s.dirtyState) == 0 && len(s.dirtyRecords) == 0 && len(s.dirtyConflicts) == 0 && len(s.archives) == 0 {
 		s.diskOK = true
 		s.diskErr = ""
 	}
@@ -988,7 +1061,7 @@ func (s *Store) decryptPayload(msgID, enc string) (messagePayload, error) {
 	return p, nil
 }
 
-func (s *Store) writeBatchTx(archives []pendingArchive, msgs []model.Message, recs []model.Record, conflicts []model.Conflict) error {
+func (s *Store) writeBatchTx(archives []pendingArchive, msgs, stateMsgs []model.Message, recs []model.Record, conflicts []model.Conflict) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("iniciar transacción de lote: %w", err)
@@ -1020,6 +1093,12 @@ func (s *Store) writeBatchTx(archives []pendingArchive, msgs []model.Message, re
 		}
 	}
 
+	for _, m := range stateMsgs {
+		if err := s.updateMessageStateTx(tx, m); err != nil {
+			return err
+		}
+	}
+
 	if len(recs) > 0 {
 		if err := saveRecordsTx(tx, kr, recs); err != nil {
 			return err
@@ -1038,6 +1117,26 @@ func (s *Store) writeBatchTx(archives []pendingArchive, msgs []model.Message, re
 }
 
 func (s *Store) upsertMessageTx(tx *sql.Tx, m model.Message) error {
+	// M5: si ya existe en SQLite una fila con el mismo ID cuya fecha de creación
+	// difiere en 24h o más (por ejemplo porque el viejo ya salió de memoria),
+	// archivar primero la fila vieja en lugar de sobrescribirla.
+	var existingCreatedStr string
+	if err := tx.QueryRow(`SELECT created_at FROM messages WHERE id = ?`, m.ID).Scan(&existingCreatedStr); err == nil {
+		if exT, err1 := model.ParseTime(existingCreatedStr); err1 == nil {
+			if newT, err2 := model.ParseTime(m.CreatedAt); err2 == nil {
+				diff := newT.Sub(exT)
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff >= 24*time.Hour {
+					if err := archiveMessageTx(tx, s.keyring(), m.ID, model.ArchivedMessageID(m.ID, exT)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
 	payloadEnc, err := s.encryptPayload(m.ID, messagePayload{
 		Title:    m.Title,
 		Message:  m.Message,
@@ -1067,6 +1166,28 @@ ON CONFLICT(id) DO UPDATE SET
 		return fmt.Errorf("guardar mensaje %s: %w", m.ID, err)
 	}
 
+	return s.upsertDeliveriesTx(tx, m)
+}
+
+func (s *Store) updateMessageStateTx(tx *sql.Tx, m model.Message) error {
+	res, err := tx.Exec(`
+UPDATE messages
+SET owner = ?, turn = ?, lease_until = ?, expires_at = ?
+WHERE id = ?`,
+		m.Owner, m.Turn, m.LeaseUntil, m.ExpiresAt, m.ID,
+	)
+	if err != nil {
+		return fmt.Errorf("actualizar estado de mensaje %s: %w", m.ID, err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		// No existe el mensaje base en disco: nunca insertar un resumen vacío (M14).
+		return nil
+	}
+	return s.upsertDeliveriesTx(tx, m)
+}
+
+func (s *Store) upsertDeliveriesTx(tx *sql.Tx, m model.Message) error {
 	for _, d := range m.Deliveries {
 		triedJSON, err := json.Marshal(nonNilStrings(d.TriedBy))
 		if err != nil {

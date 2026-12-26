@@ -22,6 +22,7 @@ const maxCapturedBody = 64 * 1024
 type telegramCapture struct {
 	mu               sync.Mutex
 	statusCode       int
+	apiErrorCode     int
 	retryAfterHeader string
 	bodyRetryAfter   int
 }
@@ -29,15 +30,16 @@ type telegramCapture struct {
 func (c *telegramCapture) reset() {
 	c.mu.Lock()
 	c.statusCode = 0
+	c.apiErrorCode = 0
 	c.retryAfterHeader = ""
 	c.bodyRetryAfter = 0
 	c.mu.Unlock()
 }
 
-func (c *telegramCapture) snapshot() (status int, headerVal string, bodySecs int) {
+func (c *telegramCapture) snapshot() (status, apiErrCode int, headerVal string, bodySecs int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.statusCode, c.retryAfterHeader, c.bodyRetryAfter
+	return c.statusCode, c.apiErrorCode, c.retryAfterHeader, c.bodyRetryAfter
 }
 
 type capturingTransport struct {
@@ -51,18 +53,26 @@ func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 
+	var apiErrCode int
 	var bodySecs int
-	if resp.StatusCode >= 400 && resp.Body != nil {
+	if resp.Body != nil && (resp.StatusCode >= 400 || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "json")) {
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCapturedBody+1))
 		_ = resp.Body.Close()
 		if readErr == nil && len(raw) <= maxCapturedBody {
 			var parsed struct {
+				OK         *bool `json:"ok"`
+				ErrorCode  int   `json:"error_code"`
 				Parameters struct {
 					RetryAfter int `json:"retry_after"`
 				} `json:"parameters"`
 			}
-			if json.Unmarshal(raw, &parsed) == nil && parsed.Parameters.RetryAfter > 0 {
-				bodySecs = parsed.Parameters.RetryAfter
+			if json.Unmarshal(raw, &parsed) == nil && (resp.StatusCode >= 400 || (parsed.OK != nil && !*parsed.OK)) {
+				if parsed.ErrorCode > 0 {
+					apiErrCode = parsed.ErrorCode
+				}
+				if parsed.Parameters.RetryAfter > 0 {
+					bodySecs = parsed.Parameters.RetryAfter
+				}
 			}
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(raw))
@@ -70,6 +80,7 @@ func (t *capturingTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 	t.capture.mu.Lock()
 	t.capture.statusCode = resp.StatusCode
+	t.capture.apiErrorCode = apiErrCode
 	t.capture.retryAfterHeader = resp.Header.Get("Retry-After")
 	t.capture.bodyRetryAfter = bodySecs
 	t.capture.mu.Unlock()
@@ -130,11 +141,20 @@ func (s *ShoutrrrSender) sendTelegram(ctx context.Context, req Request) error {
 	parts := SplitTelegramUTF16(fullText, TelegramMaxUTF16)
 
 	start := 0
-	if req.Resume != nil && req.Resume.NextPart > 0 && req.Resume.NextPart < len(parts) {
+	if req.Resume != nil && req.Resume.NextPart > 0 {
+		if req.Resume.NextPart >= len(parts) {
+			return nil
+		}
 		start = req.Resume.NextPart
 	}
 
 	for i := start; i < len(parts); i++ {
+		if strings.TrimSpace(parts[i]) == "" {
+			if req.Resume != nil {
+				req.Resume.NextPart = i + 1
+			}
+			continue
+		}
 		capture.reset()
 		err := svc.SendContext(attemptCtx, parts[i], nil)
 		if err == nil {
@@ -149,7 +169,7 @@ func (s *ShoutrrrSender) sendTelegram(ctx context.Context, req Request) error {
 }
 
 func (s *ShoutrrrSender) classifyTelegramError(err error, capture *telegramCapture, secrets []string) *SendError {
-	status, headerVal, bodySecs := capture.snapshot()
+	status, apiErrCode, headerVal, bodySecs := capture.snapshot()
 
 	// Errores de validación local de Shoutrrr son definitivos (E2).
 	if errors.Is(err, tg.ErrInvalidToken) ||
@@ -164,8 +184,13 @@ func (s *ShoutrrrSender) classifyTelegramError(err error, capture *telegramCaptu
 	}
 
 	// E2: 400, 401, 403 y 404 de Telegram son definitivos; todo lo demás es temporal.
+	// Si Telegram responde HTTP 200 con ok=false y error_code en el cuerpo, usar error_code.
+	effectiveStatus := status
+	if effectiveStatus < 400 && apiErrCode >= 400 {
+		effectiveStatus = apiErrCode
+	}
 	kind := ErrorTemporary
-	switch status {
+	switch effectiveStatus {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
 		kind = ErrorPermanent
 	}
@@ -182,8 +207,8 @@ func (s *ShoutrrrSender) classifyTelegramError(err error, capture *telegramCaptu
 	}
 
 	msg := err.Error()
-	if status > 0 && !strings.Contains(msg, fmt.Sprintf("%d", status)) {
-		msg = fmt.Sprintf("Telegram HTTP %d: %s", status, msg)
+	if effectiveStatus > 0 && !strings.Contains(msg, fmt.Sprintf("%d", effectiveStatus)) {
+		msg = fmt.Sprintf("Telegram HTTP %d: %s", effectiveStatus, msg)
 	}
 	return &SendError{
 		Kind:       kind,

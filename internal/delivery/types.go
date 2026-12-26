@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
@@ -152,6 +153,34 @@ type Peers interface {
 	SendMsgLease(ctx context.Context, targetNodeID string, req MsgLeaseRequest) (MsgLeaseResponse, error)
 	SendMsgDone(ctx context.Context, targetNodeID string, req MsgDoneRequest) (MsgDoneResponse, error)
 	SendMsgState(ctx context.Context, targetNodeID string, req MsgStateRequest) (MsgStateResponse, error)
+}
+
+// PeerError representa un error estructurado devuelto por un par en /sync
+// (contratos.md 3.3). Se comprueba con errors.As / IsPeerError.
+type PeerError struct {
+	Code    string
+	Message string
+}
+
+func (e *PeerError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+// IsPeerError informa si err contiene un *PeerError con el código indicado.
+func IsPeerError(err error, code string) bool {
+	var pe *PeerError
+	return errors.As(err, &pe) && pe.Code == code
+}
+
+// messagePersistence es la extensión opcional de MessageStore que permite a
+// delivery respetar M14 (no sobrescribir el contenido de un mensaje completo al
+// persistir un resumen y esperar a que SQLite confirme la escritura).
+type messagePersistence interface {
+	EnqueueMessageState(msg model.Message)
+	IsMessagePersisted(id string) bool
 }
 
 // MessageStore abstrae el almacenamiento SQLite para permitir pruebas aisladas.
