@@ -80,6 +80,7 @@ func (s *syncReceiver) receive(ctx context.Context, body *timedBody, declared in
 		err = l.complete()
 	}
 	if err != nil {
+		recycleChunks(chunks)
 		l.release()
 		return nil, err
 	}
@@ -91,6 +92,7 @@ func (s *syncReceiver) receive(ctx context.Context, body *timedBody, declared in
 	select {
 	case turns <- struct{}{}:
 	case <-ctx.Done():
+		recycleChunks(chunks)
 		l.release()
 		return nil, ctx.Err()
 	}
@@ -107,13 +109,47 @@ func joinChunks(chunks [][]byte, total int64) []byte {
 		return chunks[0]
 	}
 	raw := make([]byte, 0, total)
-	for i, c := range chunks {
+	for _, c := range chunks {
 		raw = append(raw, c...)
-		chunks[i] = nil
 	}
+	recycleChunks(chunks)
 	return raw
 }
 
+// chunkPools reutiliza los trozos por tamaño, de minBodyChunk a maxBodyChunk. Quien envía sin parar
+// cuerpos que se cortan generaría basura más deprisa de lo que Go la recoge, y esa memoria no la
+// cuenta el presupuesto (C10, S9). Cada recolección vacía lo que no se usa.
+var chunkPools [5]sync.Pool
+
+func chunkPool(size int64) *sync.Pool {
+	for i := range chunkPools {
+		if size == minBodyChunk<<i {
+			return &chunkPools[i]
+		}
+	}
+	return nil
+}
+
+func newChunk(size int64) []byte {
+	if p := chunkPool(size); p != nil {
+		if c, ok := p.Get().(*[]byte); ok {
+			return (*c)[:0]
+		}
+	}
+	return make([]byte, 0, size)
+}
+
+// recycleChunks recupera los trozos. Quien llama ya no los usa.
+func recycleChunks(chunks [][]byte) {
+	for i, c := range chunks {
+		if p := chunkPool(int64(cap(c))); p != nil {
+			p.Put(&c)
+		}
+		chunks[i] = nil
+	}
+}
+
+// readChunks devuelve también los trozos leídos cuando falla, para reutilizarlos.
 func readChunks(body *timedBody, l *lease, declared int64) ([][]byte, int64, error) {
 	var chunks [][]byte
 	var cur []byte
@@ -128,7 +164,7 @@ func readChunks(body *timedBody, l *lease, declared int64) ([][]byte, int64, err
 		n, err := body.Read(dst)
 		if n > 0 {
 			if total+int64(n) > maxSyncBody {
-				return nil, 0, errSyncBodyTooLarge
+				return chunks, 0, errSyncBodyTooLarge
 			}
 			if len(cur) == cap(cur) {
 				size := min(max(total, minBodyChunk), maxBodyChunk, maxSyncBody-total)
@@ -137,10 +173,10 @@ func readChunks(body *timedBody, l *lease, declared int64) ([][]byte, int64, err
 				}
 				waiting := time.Now()
 				if gerr := l.grow(size, body.hard); gerr != nil {
-					return nil, 0, gerr
+					return chunks, 0, gerr
 				}
 				body.excuse(time.Since(waiting))
-				cur = append(make([]byte, 0, size), first[0])
+				cur = append(newChunk(size), first[0])
 				chunks = append(chunks, cur)
 			} else {
 				cur = cur[:len(cur)+n]
@@ -153,7 +189,7 @@ func readChunks(body *timedBody, l *lease, declared int64) ([][]byte, int64, err
 			return chunks, total, nil
 		}
 		if err != nil {
-			return nil, 0, err
+			return chunks, 0, err
 		}
 	}
 }
