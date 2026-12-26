@@ -37,6 +37,7 @@ ORDER BY m.created_at ASC`)
 		}
 		p, err := s.decryptPayload(m.ID, payloadEnc)
 		if err != nil {
+			s.markUnreadable(m.ID)
 			s.logger.Error("no se pudo descifrar mensaje pendiente; se omite", "message_id", m.ID, "error", err.Error())
 			continue
 		}
@@ -123,6 +124,7 @@ FROM messages WHERE id = ?`, id).Scan(
 	}
 	p, err := s.decryptPayload(m.ID, payloadEnc)
 	if err != nil {
+		s.markUnreadable(id)
 		return model.Message{}, false, fmt.Errorf("descifrar mensaje %s: %w", id, err)
 	}
 	m.Title = p.Title
@@ -300,24 +302,45 @@ func (s *Store) ListMessages(filter MessageFilter) ([]MessageListItem, *string, 
 	return items, next, nil
 }
 
-// PurgeMessages elimina los mensajes terminados (sin entregas pendientes) cuya
-// fecha created_at sea anterior a cutoff (S5).
+// purgeBatch es cuántos mensajes borra la purga en cada transacción.
+const purgeBatch = 200
+
+// PurgeMessages elimina los mensajes terminados (sin entregas pendientes) cuya fecha created_at sea
+// anterior a cutoff (S5). Borra por lotes: la base tiene una sola conexión, y entre lote y lote pasan
+// las escrituras y lecturas que esperan (S1, S9).
 func (s *Store) PurgeMessages(cutoff time.Time) (int64, error) {
 	if s.IsReadOnly() {
 		return 0, ErrReadOnly
 	}
 	cutoffStr := model.FormatTime(cutoff)
-	res, err := s.db.Exec(`
-DELETE FROM messages
-WHERE created_at < ?
-  AND NOT EXISTS (
-    SELECT 1 FROM deliveries d WHERE d.message_id = messages.id AND d.status = 'pending'
-  )`, cutoffStr)
-	if err != nil {
-		err = fmt.Errorf("purgar historial: %w", err)
-		s.trackDiskResult(err)
-		return 0, err
+	var total int64
+	for {
+		res, err := s.db.Exec(`
+DELETE FROM messages WHERE id IN (
+  SELECT m.id FROM messages m
+  WHERE m.created_at < ?
+    AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.status = 'pending')
+  LIMIT ?)`, cutoffStr, purgeBatch)
+		if err != nil {
+			err = fmt.Errorf("purgar historial: %w", err)
+			s.trackDiskResult(err)
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < purgeBatch {
+			break
+		}
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			break // el apagado no espera a una purga larga: sigue en el próximo arranque (L12)
+		}
 	}
 	s.trackDiskResult(nil)
-	return res.RowsAffected()
+	return total, nil
 }

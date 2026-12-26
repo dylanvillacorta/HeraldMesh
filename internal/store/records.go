@@ -850,14 +850,13 @@ func (s *Store) ReencryptAll() (int, error) {
 	}
 
 	// 2. destinations.secret_enc
-	type pair struct{ id, enc string }
-	var dests []pair
+	var dests []encrypted
 	rows, err := tx.Query(`SELECT id, secret_enc FROM destinations WHERE secret_enc != ''`)
 	if err != nil {
 		return 0, fmt.Errorf("leer destinos para recifrar: %w", err)
 	}
 	for rows.Next() {
-		var p pair
+		var p encrypted
 		if err := rows.Scan(&p.id, &p.enc); err != nil {
 			rows.Close()
 			return 0, err
@@ -892,46 +891,38 @@ func (s *Store) ReencryptAll() (int, error) {
 		updated++
 	}
 
-	// 3. messages.payload_enc
-	var msgs []pair
-	rows, err = tx.Query(`SELECT id, payload_enc FROM messages WHERE payload_enc != ''`)
-	if err != nil {
-		return 0, fmt.Errorf("leer mensajes para recifrar: %w", err)
-	}
-	for rows.Next() {
-		var p pair
-		if err := rows.Scan(&p.id, &p.enc); err != nil {
-			rows.Close()
-			return 0, err
+	// 3. messages.payload_enc. Por partes: el historial entero no cabe en memoria (S9).
+	for last := ""; ; {
+		msgs, err := nextPayloads(tx, last)
+		if err != nil {
+			return 0, fmt.Errorf("leer mensajes para recifrar: %w", err)
 		}
-		if kr.NeedsReencrypt(p.enc) {
-			msgs = append(msgs, p)
+		if len(msgs) == 0 {
+			break
 		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	rows.Close()
-
-	for _, p := range msgs {
-		if s.reencryptHook != nil {
-			if err := s.reencryptHook("message"); err != nil {
-				return 0, err
+		last = msgs[len(msgs)-1].id
+		for _, p := range msgs {
+			if !kr.NeedsReencrypt(p.enc) {
+				continue
 			}
+			if s.reencryptHook != nil {
+				if err := s.reencryptHook("message"); err != nil {
+					return 0, err
+				}
+			}
+			plain, err := kr.Decrypt(p.id, p.enc)
+			if err != nil {
+				return 0, fmt.Errorf("descifrar mensaje %s para recifrar: %w", p.id, err)
+			}
+			newEnc, err := kr.Encrypt(p.id, plain)
+			if err != nil {
+				return 0, fmt.Errorf("recifrar mensaje %s: %w", p.id, err)
+			}
+			if _, err := tx.Exec(`UPDATE messages SET payload_enc = ? WHERE id = ?`, newEnc, p.id); err != nil {
+				return 0, fmt.Errorf("actualizar mensaje %s: %w", p.id, err)
+			}
+			updated++
 		}
-		plain, err := kr.Decrypt(p.id, p.enc)
-		if err != nil {
-			return 0, fmt.Errorf("descifrar mensaje %s para recifrar: %w", p.id, err)
-		}
-		newEnc, err := kr.Encrypt(p.id, plain)
-		if err != nil {
-			return 0, fmt.Errorf("recifrar mensaje %s: %w", p.id, err)
-		}
-		if _, err := tx.Exec(`UPDATE messages SET payload_enc = ? WHERE id = ?`, newEnc, p.id); err != nil {
-			return 0, fmt.Errorf("actualizar mensaje %s: %w", p.id, err)
-		}
-		updated++
 	}
 
 	if s.reencryptHook != nil {
@@ -946,4 +937,25 @@ func (s *Store) ReencryptAll() (int, error) {
 	}
 	s.trackDiskResult(nil)
 	return updated, nil
+}
+
+// encrypted es un valor cifrado y el ID con el que se cifró.
+type encrypted struct{ id, enc string }
+
+// nextPayloads lee los contenidos de los mensajes que siguen a last por ID.
+func nextPayloads(tx *sql.Tx, last string) ([]encrypted, error) {
+	rows, err := tx.Query(`SELECT id, payload_enc FROM messages WHERE id > ? AND payload_enc != '' ORDER BY id LIMIT 64`, last)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []encrypted
+	for rows.Next() {
+		var p encrypted
+		if err := rows.Scan(&p.id, &p.enc); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
