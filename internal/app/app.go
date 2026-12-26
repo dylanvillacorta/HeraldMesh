@@ -245,11 +245,15 @@ func (a *App) Run(ctx context.Context) error {
 	if err := a.Start(); err != nil {
 		return err
 	}
+	keeperCtx, stopKeeper := context.WithCancel(ctx)
+	defer stopKeeper()
+	go returnIdleMemory(keeperCtx)
 	var failure error
 	select {
 	case <-ctx.Done():
 	case failure = <-a.errs:
 	}
+	stopKeeper()
 	started := time.Now()
 	a.logger.Info("apagado ordenado iniciado")
 	a.Shutdown()

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -84,6 +85,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 
+	limitMemory()
 	logger := newLogger(stdout)
 	logger.Info("heraldmesh", "version", version, "data", *data)
 	node, err := app.New(app.Options{
@@ -97,6 +99,18 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		return err
 	}
 	return node.Run(ctx)
+}
+
+// softMemoryLimit es la memoria de Go a partir de la que recolecta con más frecuencia en vez de crecer
+// (S9). Está por encima de lo que ocupan de verdad las colas llenas, así que no cuesta nada en el uso
+// normal, y por debajo del mem_limit de compose.yaml, que también cuenta los búferes de red.
+const softMemoryLimit = 256 << 20
+
+// limitMemory pone el límite, salvo que el operador lo decida con GOMEMLIMIT.
+func limitMemory() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(softMemoryLimit)
+	}
 }
 
 func runHealth(ctx context.Context, args []string, stderr io.Writer) error {
