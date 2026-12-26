@@ -50,7 +50,7 @@ Un programa en Go, solo con la librería estándar:
 | A5 | Se apaga n2; en n1 se crea un cliente, se edita otro, se borra un destino y se revoca un token. n2 vuelve y en menos de 60 segundos tiene lo mismo, sin lo borrado; el token revocado da 401. |
 | A6 | Un nodo con el canal en error: `POST` da 503 en 5 a 6 segundos. Se repara el canal y el mismo `POST` con la misma clave termina en 200, con un solo mensaje recibido por cada envío aceptado. |
 | A7 | Sobre válido: 200. El mismo sobre otra vez: 404. Con un byte cambiado en cada campo: 404. Hora vieja: 404. Emisor inexistente: 404. Todos los 404 son idénticos. |
-| A8 | `/`, `/api`, `/api/setup`, `/index.html` y variantes con `..`, `//` y mayúsculas dan 404 en el puerto 8080 y a través del Worker y del Tunnel simulado. |
+| A8 | `/`, `/api`, `/api/setup`, `/index.html` y variantes con `..`, `//` y mayúsculas dan 404 en el puerto 8080 y a través del Worker y del Tunnel simulado. Excepción: Cloudflare resuelve los `..` antes del Worker, así que `POST /api/../notify` le llega como `/notify` y, sin token, da 401. |
 | A9 | n3 se une con n1 y n2 funcionando. Recibe clientes, tokens, destinos y rutas; acepta un `POST` con un token existente; n2 lo conoce en segundos y ningún contenedor se reinició. |
 | A10 | El código usado se rechaza. El caducado se comprueba con la prueba de Go de reloj simulado, que este programa ejecuta. Se retira n3: sus peticiones a n1 y n2 dan 404, n1 y n2 siguen sincronizando y los secretos se leen con la clave nueva. |
 
