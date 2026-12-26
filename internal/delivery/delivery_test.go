@@ -279,19 +279,28 @@ func (m *memStore) EnqueueMessage(msg model.Message) {
 			}
 		}
 	}
-	m.msgs[msg.ID] = msg.Clone()
+	m.tableLocked(msg.ID)[msg.ID] = msg.Clone()
 	m.mu.Unlock()
+}
+
+// tableLocked devuelve dónde vive un ID: los archivados se cuentan aparte.
+func (m *memStore) tableLocked(id string) map[string]model.Message {
+	if _, ok := m.archived[id]; ok {
+		return m.archived
+	}
+	return m.msgs
 }
 
 func (m *memStore) EnqueueMessageState(msg model.Message) {
 	m.mu.Lock()
-	if old, ok := m.msgs[msg.ID]; ok {
+	table := m.tableLocked(msg.ID)
+	if old, ok := table[msg.ID]; ok {
 		old.Owner = msg.Owner
 		old.Turn = msg.Turn
 		old.LeaseUntil = msg.LeaseUntil
 		old.ExpiresAt = msg.ExpiresAt
 		old.Deliveries = msg.Clone().Deliveries
-		m.msgs[msg.ID] = old
+		table[msg.ID] = old
 	}
 	m.mu.Unlock()
 }
@@ -315,9 +324,11 @@ func (m *memStore) LoadPendingMessages() ([]model.Message, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []model.Message
-	for _, msg := range m.msgs {
-		if msg.Status() == model.MessagePending {
-			out = append(out, msg.Clone())
+	for _, table := range []map[string]model.Message{m.msgs, m.archived} {
+		for _, msg := range table {
+			if msg.Status() == model.MessagePending {
+				out = append(out, msg.Clone())
+			}
 		}
 	}
 	return out, nil
@@ -633,7 +644,7 @@ func TestCapacityLimits_M13(t *testing.T) {
 		mkCopy := func(key string) model.Message {
 			return model.Message{
 				ID: model.MessageID(fix.tokenID, key), TokenID: fix.tokenID, IdempotencyKey: key,
-				BodyHash: model.BodyHash("", "x", ""), Owner: "n2", Turn: 0,
+				BodyHash: model.BodyHash("", "x", ""), Message: "x", Owner: "n2", Turn: 0,
 				CreatedAt: model.FormatTime(time.Now()), ExpiresAt: model.FormatTime(time.Now().Add(time.Hour)),
 				Deliveries: []model.Delivery{{DestinationID: fix.dest1ID, Status: model.DeliveryPending}},
 			}
@@ -829,7 +840,7 @@ func TestPeerConflict409_L3(t *testing.T) {
 		id := model.MessageID(fix.tokenID, "k-conf")
 		_, _ = e2.HandleMsgPut("n1", MsgPutRequest{Message: model.Message{
 			ID: id, TokenID: fix.tokenID, IdempotencyKey: "k-conf",
-			BodyHash: model.BodyHash("", "distinto", ""), Owner: "n2", Turn: 0,
+			BodyHash: model.BodyHash("", "distinto", ""), Message: "distinto", Owner: "n2", Turn: 0,
 			CreatedAt: model.FormatTime(time.Now()), ExpiresAt: model.FormatTime(time.Now().Add(time.Hour)),
 			Deliveries: []model.Delivery{{DestinationID: fix.dest1ID, Status: model.DeliveryPending}},
 		}})

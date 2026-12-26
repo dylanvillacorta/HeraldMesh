@@ -4,23 +4,39 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dylanvillacorta/heraldmesh/internal/channel"
 	"github.com/dylanvillacorta/heraldmesh/internal/model"
 	"github.com/dylanvillacorta/heraldmesh/internal/state"
+	"github.com/dylanvillacorta/heraldmesh/internal/store"
 )
 
 const (
-	maxPeerConcurrency     = 4
-	maxShutdownHandoffConc = 16
-	maxStateBatchIDs       = 500
-	persistCheckInterval   = time.Second
-	conflictErrorText      = "conflicto de clave de idempotencia"
+	maxPeerConcurrency    = 4
+	maxHandoffConcurrency = 16
+	maxStateBatchIDs      = 500
+	peerRequestTimeout    = 5 * time.Second
+	deadPeerMemory        = 5 * time.Second
+	persistCheckInterval  = time.Second
+	conflictErrorText     = "conflicto de clave de idempotencia"
+	expiredErrorText      = "caducado"
+
+	// supersededMargin cubre el desvío de reloj tolerado entre nodos (C9) al decidir
+	// si otro nodo pudo reutilizar ya la clave de un mensaje (M5).
+	supersededMargin = 2 * time.Minute
+
+	// Reparto del apagado (L12). El total nunca pasa de shutdownTotal.
+	shutdownTotal       = 25 * time.Second
+	shutdownCancelGrace = time.Second
+	shutdownHandoffEnd  = 19 * time.Second
+	shutdownDrainGrace  = 2 * time.Second
 )
 
 // Options configura un Engine de entrega.
@@ -75,39 +91,54 @@ type config struct {
 	HandoffThreshold     int
 }
 
+const (
+	bucketNone uint8 = iota
+	bucketOwned
+	bucketCopy
+)
+
 type msgRecord struct {
-	msg            model.Message
-	bytes          int
-	summary        bool // M14: solo metadatos en memoria; contenido vive en SQLite
-	conflict       bool
-	copyPeers      map[string]bool // nodos que confirmaron msg_put hoy
-	nextCopyAt     time.Time
-	lastLeaseAt    time.Time
-	nextLeaseAt    time.Time
-	consecTemp     map[string]int // fallos temporales seguidos por destino (L6)
-	resumes        map[string]*channel.ResumeState
-	inFlight       map[string]bool // en cola o ejecutándose hacia un destino
-	executing      map[string]bool // ejecutando e.sender.Send ahora mismo (L12)
-	handoffQueued  bool
-	handoffActive  bool
-	failoverActive bool
-	donePending    map[string]time.Time // peer -> deadline hasta cuándo reintentar msg_done (L9)
-	nextDoneAt     time.Time
-	waiters        []chan NotifyResult
+	msg              model.Message
+	bytes            int
+	summary          bool // M14: solo metadatos en memoria; contenido vive en SQLite
+	conflict         bool
+	archivedID       string          // M5: ID bajo el que quedó archivado si fue reemplazado
+	copyPeers        map[string]bool // nodos que confirmaron tener la copia del turno actual
+	nextCopyAt       time.Time
+	lastLeaseAt      time.Time
+	consecTemp       map[string]int // fallos temporales seguidos por destino (L6)
+	resumes          map[string]*channel.ResumeState
+	inFlight         map[string]bool // en cola o ejecutándose hacia un destino
+	executing        map[string]bool // ejecutando e.sender.Send ahora mismo (L12)
+	handoffQueued    bool
+	handoffActive    bool                 // lo apaga solo la goroutine de la cesión
+	disabledFallback bool                 // N16: ningún par aceptó (o nodo solo); lo termina él
+	failoverActive   bool                 // lo apaga solo la goroutine del relevo
+	donePending      map[string]time.Time // peer -> deadline hasta cuándo reintentar msg_done (L9)
+	nextDoneAt       time.Time
+	waiters          []chan NotifyResult
+
+	// Contabilidad exacta de capacidad (M13).
+	inMsgs              bool
+	countedOwnedPending bool
+	countedCopyPending  bool
+	countedBucket       uint8
+	countedBytes        int
 
 	// Índices internos para planificación O(log N) sin recorrer e.msgs.
 	active   bool
 	dirty    bool
 	nextWake time.Time
 	heapIdx  int
+	stepSeq  uint64 // última pasada del bucle que lo procesó
 }
 
 func (r *msgRecord) isOwnedPending(self string) bool {
-	return !r.conflict && r.msg.Owner == self && r.msg.Status() == model.MessagePending
+	return !r.conflict && !r.summary && r.msg.Owner == self && r.msg.Status() == model.MessagePending
 }
 
 func (r *msgRecord) isCopyPending(self string) bool {
-	return !r.conflict && r.msg.Owner != self && r.msg.Status() == model.MessagePending
+	return !r.conflict && !r.summary && r.msg.Owner != self && r.msg.Status() == model.MessagePending
 }
 
 func (r *msgRecord) hasAnyInFlight() bool {
@@ -165,6 +196,7 @@ func (h *wakeHeap) Pop() any {
 
 type purgeItem struct {
 	id      string
+	rec     *msgRecord
 	purgeAt time.Time
 }
 
@@ -183,6 +215,7 @@ func (h *purgeHeap) Pop() any {
 }
 
 type sendJob struct {
+	rec    *msgRecord
 	msgID  string
 	destID string
 	turn   int
@@ -199,25 +232,34 @@ type peerTaskKind uint8
 const (
 	peerTaskCopy peerTaskKind = iota
 	peerTaskDone
-	peerTaskPutFinal
-	peerTaskState
 )
 
+// peerTask identifica un trabajo hacia otro nodo. Lo que se envía se toma del registro
+// al ejecutarlo, no al encolarlo: la cola de un nodo lento puede tardar minutos.
 type peerTask struct {
-	kind    peerTaskKind
-	msg     model.Message
-	doneReq MsgDoneRequest
-	stateID string
+	kind peerTaskKind
+	rec  *msgRecord
 }
 
 type peerPool struct {
-	peerID        string
-	queue         []peerTask
-	notifyCh      chan struct{}
-	copyInFlight  map[string]bool
-	doneInFlight  map[string]bool
-	stateInFlight map[string]bool
-	leaseActive   bool
+	peerID      string
+	queue       []peerTask
+	notifyCh    chan struct{}
+	busy        map[peerTask]bool // en cola o en curso
+	leaseActive bool              // hay un msg_lease en curso
+	leaseDue    bool              // toca enviar msg_lease en cuanto se pueda
+	nextLeaseAt time.Time
+}
+
+type leaseTarget struct {
+	rec  *msgRecord
+	item MsgLeaseItem
+}
+
+type handoffTarget struct {
+	rec         *msgRecord
+	msg         model.Message
+	forDisabled bool
 }
 
 // Engine gestiona la aceptación, cola en memoria, reintentos, reserva, relevo,
@@ -237,11 +279,15 @@ type Engine struct {
 	mu             sync.Mutex
 	msgs           map[string]*msgRecord
 	active         map[string]*msgRecord
+	owned          map[*msgRecord]struct{} // propios con contenido: candidatos a reserva (L4)
+	staleSummaries map[string]*msgRecord   // resúmenes con cambios que quizá no están aún en disco
 	dirtyIDs       map[string]struct{}
 	wakeQ          wakeHeap
 	purgeQ         purgeHeap
 	lastSnap       *state.Snapshot
 	lastPeers      []string
+	lastEnabled    bool
+	hasLastEnabled bool
 	ownedPending   int
 	ownedBytes     int
 	copyPending    int
@@ -252,12 +298,21 @@ type Engine struct {
 	shuttingDown   bool
 	pools          map[string]*destPool
 	peerPools      map[string]*peerPool
+	steps          atomic.Int64
+	stepSeq        uint64
+	rankSnap       *state.Snapshot
+	rankCache      map[string]int
 
 	// Control de ciclo de vida para cierre limpio sin goroutines colgadas.
-	ctx      context.Context
-	cancel   context.CancelFunc
-	signalCh chan struct{}
-	wg       sync.WaitGroup
+	ctx         context.Context
+	cancel      context.CancelFunc
+	sendCtx     context.Context // derivado de ctx; se cancela antes de ceder en el apagado
+	sendCancel  context.CancelFunc
+	unsubscribe func()
+	signalCh    chan struct{}
+	handoffSem  chan struct{}
+	handoffDead deadPeers
+	wg          sync.WaitGroup
 }
 
 // New crea un Engine listo para arrancar con Start.
@@ -296,26 +351,32 @@ func New(opts Options) *Engine {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	sendCtx, sendCancel := context.WithCancel(ctx)
 	return &Engine{
-		self:        opts.SelfNodeID,
-		state:       opts.State,
-		store:       opts.Store,
-		persist:     pers,
-		peers:       opts.Peers,
-		sender:      opts.Sender,
-		logger:      logger,
-		now:         nowFn,
-		operational: opts.Operational,
-		cfg:         cfg,
-		msgs:        make(map[string]*msgRecord),
-		active:      make(map[string]*msgRecord),
-		dirtyIDs:    make(map[string]struct{}),
-		pools:       make(map[string]*destPool),
-		peerPools:   make(map[string]*peerPool),
-		execDoneCh:  make(chan struct{}, 1),
-		ctx:         ctx,
-		cancel:      cancel,
-		signalCh:    make(chan struct{}, 1),
+		self:           opts.SelfNodeID,
+		state:          opts.State,
+		store:          opts.Store,
+		persist:        pers,
+		peers:          opts.Peers,
+		sender:         opts.Sender,
+		logger:         logger,
+		now:            nowFn,
+		operational:    opts.Operational,
+		cfg:            cfg,
+		msgs:           make(map[string]*msgRecord),
+		active:         make(map[string]*msgRecord),
+		owned:          make(map[*msgRecord]struct{}),
+		staleSummaries: make(map[string]*msgRecord),
+		dirtyIDs:       make(map[string]struct{}),
+		pools:          make(map[string]*destPool),
+		peerPools:      make(map[string]*peerPool),
+		execDoneCh:     make(chan struct{}, 1),
+		ctx:            ctx,
+		cancel:         cancel,
+		sendCtx:        sendCtx,
+		sendCancel:     sendCancel,
+		signalCh:       make(chan struct{}, 1),
+		handoffSem:     make(chan struct{}, maxHandoffConcurrency),
 	}
 }
 
@@ -348,31 +409,156 @@ func (e *Engine) newRecord(m model.Message, now time.Time) *msgRecord {
 		executing:   make(map[string]bool),
 		donePending: make(map[string]time.Time),
 		lastLeaseAt: now,
-		nextLeaseAt: now.Add(e.cfg.LeaseInterval),
 		heapIdx:     -1,
 	}
 }
 
-func (e *Engine) addRecordLocked(rec *msgRecord, now time.Time) {
-	e.msgs[rec.msg.ID] = rec
-	if rec.summary && rec.msg.Status() != model.MessagePending {
-		e.schedulePurgeLocked(rec, now)
-	} else {
-		e.active[rec.msg.ID] = rec
-		rec.active = true
-		e.markDirtyLocked(rec)
-	}
-	if rec.isOwnedPending(e.self) {
-		e.ownedPending++
-		e.ownedBytes += rec.bytes
-	} else if rec.isCopyPending(e.self) {
-		e.copyPending++
-		e.copyBytes += rec.bytes
+// stampDeliveryTurns anota que todos los estados pertenecen al turno del mensaje:
+// quien crea, toma o recibe un turno fija con él los estados de los que parte.
+func stampDeliveryTurns(m *model.Message) {
+	for i := range m.Deliveries {
+		m.Deliveries[i].Turn = m.Turn
 	}
 }
 
+// statesCurrent informa si todos los estados no finales son del turno del mensaje.
+// Es falso cuando una reserva anunció un turno nuevo y el msg_put aún no llegó (L4).
+func statesCurrent(m *model.Message) bool {
+	for i := range m.Deliveries {
+		if d := &m.Deliveries[i]; d.Status != model.DeliverySent && d.Turn < m.Turn {
+			return false
+		}
+	}
+	return true
+}
+
+// currentDeliveries devuelve los estados que se pueden comunicar junto al turno del
+// mensaje: los de un turno anterior se omiten, porque quien los recibiera los tomaría
+// por resultados del turno nuevo (L4, L10).
+func currentDeliveries(m *model.Message) []model.Delivery {
+	out := make([]model.Delivery, 0, len(m.Deliveries))
+	for i := range m.Deliveries {
+		if d := &m.Deliveries[i]; d.Status == model.DeliverySent || d.Turn >= m.Turn {
+			out = append(out, d.Clone())
+		}
+	}
+	return out
+}
+
+func countTerminal(dels []model.Delivery) int {
+	n := 0
+	for i := range dels {
+		if dels[i].Status != model.DeliveryPending {
+			n++
+		}
+	}
+	return n
+}
+
+func hasDeliveryIn(dels []model.Delivery, status model.DeliveryStatus) bool {
+	return slices.ContainsFunc(dels, func(d model.Delivery) bool { return d.Status == status })
+}
+
+func (e *Engine) addRecordLocked(rec *msgRecord, now time.Time) {
+	e.msgs[rec.msg.ID] = rec
+	rec.inMsgs = true
+	if rec.summary {
+		e.schedulePurgeLocked(rec, now)
+	} else {
+		e.markDirtyLocked(rec)
+	}
+	e.syncCountersLocked(rec)
+}
+
+// setOwnerLocked aplica un cambio de dueño o de turno (L1). Lo confirmado para el
+// turno anterior deja de valer (L9); si el dueño pasa a ser este nodo, sus estados
+// son desde ahora los del turno nuevo.
+func (e *Engine) setOwnerLocked(rec *msgRecord, owner string, turn int, now time.Time) {
+	rec.msg.Owner = owner
+	rec.msg.Turn = turn
+	rec.lastLeaseAt = now
+	rec.nextCopyAt = time.Time{}
+	rec.handoffQueued = false
+	rec.disabledFallback = false
+	if !rec.summary {
+		rec.copyPeers = make(map[string]bool)
+		rec.consecTemp = make(map[string]int)
+	}
+	if owner == e.self {
+		stampDeliveryTurns(&rec.msg)
+	}
+	e.syncCountersLocked(rec)
+}
+
+// confirmCopy anota que peer tiene la copia del turno actual (L2). Un resumen
+// no lleva esa cuenta (M14).
+func (rec *msgRecord) confirmCopy(peer string) {
+	if peer == "" || rec.summary {
+		return
+	}
+	if rec.copyPeers == nil {
+		rec.copyPeers = make(map[string]bool)
+	}
+	rec.copyPeers[peer] = true
+}
+
+func (e *Engine) syncCountersLocked(rec *msgRecord) {
+	if rec.countedOwnedPending {
+		e.ownedPending--
+		rec.countedOwnedPending = false
+	}
+	if rec.countedCopyPending {
+		e.copyPending--
+		rec.countedCopyPending = false
+	}
+	if rec.countedBucket == bucketOwned {
+		e.ownedBytes -= rec.countedBytes
+	} else if rec.countedBucket == bucketCopy {
+		e.copyBytes -= rec.countedBytes
+	}
+	rec.countedBucket = bucketNone
+	rec.countedBytes = 0
+
+	if rec.inMsgs && !rec.summary && !rec.conflict && rec.msg.Owner == e.self {
+		e.owned[rec] = struct{}{}
+	} else {
+		delete(e.owned, rec)
+	}
+	if !rec.inMsgs {
+		return
+	}
+	if rec.isOwnedPending(e.self) {
+		e.ownedPending++
+		rec.countedOwnedPending = true
+	} else if rec.isCopyPending(e.self) {
+		e.copyPending++
+		rec.countedCopyPending = true
+	}
+	// M13: contar también el contenido de los terminados que aún no se pueden liberar (M14).
+	if !rec.summary && rec.bytes > 0 {
+		if rec.msg.Owner == e.self {
+			e.ownedBytes += rec.bytes
+			rec.countedBucket = bucketOwned
+		} else {
+			e.copyBytes += rec.bytes
+			rec.countedBucket = bucketCopy
+		}
+		rec.countedBytes = rec.bytes
+	}
+}
+
+func (e *Engine) uncountRecordLocked(rec *msgRecord) {
+	rec.inMsgs = false
+	if e.staleSummaries[rec.msg.ID] == rec {
+		delete(e.staleSummaries, rec.msg.ID)
+	}
+	e.syncCountersLocked(rec)
+}
+
+// markDirtyLocked pide al bucle que reevalúe el registro. Un resumen no tiene nada
+// que planificar: ni se envía ni se releva (M14).
 func (e *Engine) markDirtyLocked(rec *msgRecord) {
-	if rec == nil {
+	if rec == nil || rec.summary || !rec.inMsgs {
 		return
 	}
 	if !rec.active {
@@ -416,34 +602,35 @@ func (e *Engine) removeFromActiveLocked(rec *msgRecord) {
 func (e *Engine) schedulePurgeLocked(rec *msgRecord, now time.Time) {
 	created, err := model.ParseTime(rec.msg.CreatedAt)
 	if err != nil {
-		return
+		created = now
 	}
 	purgeAt := created.Add(e.cfg.MessageTTL)
 	if !now.Before(purgeAt) {
 		// Ya cumplió 24h desde su creación: liberar inmediatamente.
-		delete(e.msgs, rec.msg.ID)
+		if cur, ok := e.msgs[rec.msg.ID]; ok && cur == rec {
+			e.uncountRecordLocked(rec)
+			delete(e.msgs, rec.msg.ID)
+		}
 		return
 	}
-	heap.Push(&e.purgeQ, purgeItem{id: rec.msg.ID, purgeAt: purgeAt})
+	heap.Push(&e.purgeQ, purgeItem{id: rec.msg.ID, rec: rec, purgeAt: purgeAt})
 }
 
 func (e *Engine) isEnabled() bool {
 	if e.operational != nil && !e.operational() {
 		return false
 	}
-	snap := e.state.Snapshot()
-	nv, ok := snap.NodeByID(e.self)
+	nv, ok := e.state.Snapshot().NodeByID(e.self)
 	if !ok {
-		return true
+		return !e.isRetired()
 	}
 	return nv.Data.Enabled
 }
 
-func (e *Engine) isShuttingDown() bool {
-	e.mu.Lock()
-	v := e.shuttingDown
-	e.mu.Unlock()
-	return v
+// isRetired informa si el registro de este nodo está borrado (N15).
+func (e *Engine) isRetired() bool {
+	r, ok := e.state.Snapshot().Record(model.KindNode, e.self)
+	return ok && r.Deleted
 }
 
 func (e *Engine) enabledPeerIDs() []string {
@@ -518,6 +705,9 @@ func (e *Engine) persistStateLocked(rec *msgRecord) {
 	}
 	if e.persist != nil {
 		e.persist.EnqueueMessageState(rec.msg)
+		if rec.inMsgs {
+			e.staleSummaries[rec.msg.ID] = rec
+		}
 	}
 }
 
@@ -528,59 +718,72 @@ func (e *Engine) isPersisted(id string) bool {
 	return e.persist.IsMessagePersisted(id)
 }
 
-func (e *Engine) archiveAndReplaceLocked(oldRec *msgRecord, newMsg model.Message, fromPeer string, now time.Time) {
+// archiveAndReplaceLocked aplica M5: el mensaje anterior sale de memoria con otro ID,
+// lo que tuviera pendiente queda caducado y su ID pasa al mensaje nuevo. Devuelve el
+// registro nuevo.
+func (e *Engine) archiveAndReplaceLocked(oldRec *msgRecord, newMsg model.Message, now time.Time) *msgRecord {
+	oldID := oldRec.msg.ID
 	oldCreated, err := model.ParseTime(oldRec.msg.CreatedAt)
 	if err != nil {
 		oldCreated = now
 	}
-	archivedID := model.ArchivedMessageID(oldRec.msg.ID, oldCreated)
-	oldOwned := oldRec.isOwnedPending(e.self)
-	oldCopy := oldRec.isCopyPending(e.self)
-	if oldOwned {
-		e.ownedPending--
-		e.ownedBytes -= oldRec.bytes
-	} else if oldCopy {
-		e.copyPending--
-		e.copyBytes -= oldRec.bytes
-	}
+	oldRec.archivedID = model.ArchivedMessageID(oldID, oldCreated)
+	expirePending(&oldRec.msg, nil, now)
+	clear(oldRec.donePending)
+	oldRec.nextDoneAt = time.Time{}
+	oldRec.handoffQueued = false
+	e.releaseWaitersLocked(oldRec, e.enabledPeerIDs())
+	e.uncountRecordLocked(oldRec)
 	e.removeFromActiveLocked(oldRec)
 
 	newRec := e.newRecord(newMsg, now)
-	if newRec.msg.Owner == e.self && fromPeer != "" {
-		newRec.copyPeers[fromPeer] = true
-		newRec.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-		e.applyTakeoverNextAtLocked(newRec, now)
-	}
 	e.addRecordLocked(newRec, now)
 
 	if e.store != nil {
-		e.store.EnqueueArchiveAndReplace(oldRec.msg.ID, archivedID, newMsg)
+		e.store.EnqueueArchiveAndReplace(oldID, oldRec.archivedID, newMsg)
+		e.persistArchivedLocked(oldRec)
+	}
+	return newRec
+}
+
+// persistArchivedLocked guarda bajo su ID de archivo el estado final de un mensaje
+// reemplazado, para que un reinicio no encuentre nada pendiente en él (M5).
+func (e *Engine) persistArchivedLocked(rec *msgRecord) {
+	if e.store == nil {
+		return
+	}
+	final := rec.msg.Clone()
+	final.ID = rec.archivedID
+	if !rec.summary {
+		e.store.EnqueueMessage(final)
+	} else if e.persist != nil {
+		e.persist.EnqueueMessageState(final)
 	}
 }
 
-func (e *Engine) updateCountersDeltaLocked(rec *msgRecord, prevOwnedPending, prevCopyPending bool) {
-	curOwned := rec.isOwnedPending(e.self)
-	curCopy := rec.isCopyPending(e.self)
-
-	if prevOwnedPending && !curOwned {
-		e.ownedPending--
-		e.ownedBytes -= rec.bytes
-	} else if !prevOwnedPending && curOwned {
-		e.ownedPending++
-		e.ownedBytes += rec.bytes
+// expirePending deja fallido con motivo caducado lo que siga pendiente, salvo los
+// destinos de skip, y devuelve si cambió algo (M5, E8).
+func expirePending(m *model.Message, skip map[string]bool, now time.Time) bool {
+	changed := false
+	nowStr := model.FormatTime(now)
+	for i := range m.Deliveries {
+		d := &m.Deliveries[i]
+		if d.Status != model.DeliveryPending || skip[d.DestinationID] {
+			continue
+		}
+		reason := expiredErrorText
+		d.Status = model.DeliveryFailed
+		d.LastError = &reason
+		d.UpdatedAt = nowStr
+		changed = true
 	}
-	if prevCopyPending && !curCopy {
-		e.copyPending--
-		e.copyBytes -= rec.bytes
-	} else if !prevCopyPending && curCopy {
-		e.copyPending++
-		e.copyBytes += rec.bytes
-	}
+	return changed
 }
 
 func deliveryEqual(a, b model.Delivery) bool {
 	if a.DestinationID != b.DestinationID ||
 		a.Status != b.Status ||
+		a.Turn != b.Turn ||
 		a.Attempts != b.Attempts ||
 		a.NextAt != b.NextAt ||
 		a.UpdatedAt != b.UpdatedAt {
@@ -595,27 +798,132 @@ func deliveryEqual(a, b model.Delivery) bool {
 	return slices.Equal(a.TriedBy, b.TriedBy)
 }
 
-func (e *Engine) mergeDeliveriesLocked(rec *msgRecord, localTurn int, incoming []model.Delivery, incomingTurn int) bool {
-	changed := false
-	byDest := make(map[string]int, len(rec.msg.Deliveries))
-	for i, d := range rec.msg.Deliveries {
-		byDest[d.DestinationID] = i
+// sameDeliveries compara dos listas de estados obtenidas del mismo registro, que
+// conserva siempre el orden de sus destinos.
+func sameDeliveries(a, b []model.Delivery) bool {
+	return slices.EqualFunc(a, b, func(x, y model.Delivery) bool {
+		return x.DestinationID == y.DestinationID && x.Status == y.Status && x.Turn == y.Turn
+	})
+}
+
+// mergeDeliveries aplica L10 usando el turno propio de cada estado local. Solo con
+// full (un msg_put cuyo turno no pierde, que trae el mensaje entero) puede volver a
+// pendiente un destino terminado o aparecer un destino pendiente nuevo (L13, M14).
+func mergeDeliveries(local, incoming []model.Delivery, inTurn int, full bool) ([]model.Delivery, bool) {
+	out := make([]model.Delivery, len(local), len(local)+len(incoming))
+	byDest := make(map[string]int, len(local))
+	for i := range local {
+		out[i] = local[i].Clone()
+		byDest[local[i].DestinationID] = i
 	}
-	for _, in := range incoming {
+	changed := false
+	for i := range incoming {
+		in := incoming[i].Clone()
+		in.Turn = inTurn
 		idx, ok := byDest[in.DestinationID]
 		if !ok {
-			rec.msg.Deliveries = append(rec.msg.Deliveries, in.Clone())
-			byDest[in.DestinationID] = len(rec.msg.Deliveries) - 1
+			if in.Status == model.DeliveryPending && !full {
+				continue
+			}
+			byDest[in.DestinationID] = len(out)
+			out = append(out, in)
 			changed = true
 			continue
 		}
-		merged := model.MergeDelivery(rec.msg.Deliveries[idx], localTurn, in, incomingTurn)
-		if !deliveryEqual(merged, rec.msg.Deliveries[idx]) {
-			rec.msg.Deliveries[idx] = merged
+		cur := out[idx]
+		if in.Status == model.DeliveryPending && cur.Status != model.DeliveryPending && !full {
+			continue
+		}
+		merged := model.MergeDelivery(cur, cur.Turn, in, inTurn)
+		switch {
+		case merged.Status == model.DeliverySent:
+			merged.Turn = max(cur.Turn, inTurn)
+		case merged.Status == model.DeliveryPending && !full:
+			// Sin el mensaje entero no se conoce su nuevo vencimiento (L13): el estado
+			// sigue siendo del turno anterior hasta que llegue el msg_put.
+			merged.Turn = cur.Turn
+		}
+		if cur.Status == model.DeliverySent {
+			merged.Turn = cur.Turn
+		}
+		if !deliveryEqual(merged, cur) {
+			out[idx] = merged
 			changed = true
 		}
 	}
+	if !changed {
+		return local, false
+	}
+	return out, true
+}
+
+// mergeDeliveriesLocked fusiona estados sueltos (msg_done, msg_state, msg_put que
+// pierde): nunca devuelve a pendiente nada terminado.
+func (e *Engine) mergeDeliveriesLocked(rec *msgRecord, incoming []model.Delivery, inTurn int) bool {
+	merged, changed := mergeDeliveries(rec.msg.Deliveries, incoming, inTurn, false)
+	if changed {
+		rec.msg.Deliveries = merged
+	}
 	return changed
+}
+
+// afterRemoteStatesLocked guarda, comunica y replanifica un registro cuyos estados o
+// dueño cambiaron por información de otro nodo.
+func (e *Engine) afterRemoteStatesLocked(rec *msgRecord, prevTerminal int, fromPeer string, peers []string, now time.Time) {
+	e.syncCountersLocked(rec)
+	e.persistRecordLocked(rec)
+	if rec.msg.Owner == e.self && countTerminal(rec.msg.Deliveries) > prevTerminal {
+		// L9: el dueño también informa de lo que supo por otro nodo.
+		others := make([]string, 0, len(peers))
+		for _, p := range peers {
+			if p != fromPeer {
+				others = append(others, p)
+			}
+		}
+		e.markDonePendingLocked(rec, others, now)
+	}
+	e.notifyWaitersLocked(rec)
+	e.markDirtyLocked(rec)
+}
+
+// restoreContentLocked devuelve su contenido a un resumen que va a quedar pendiente.
+func (e *Engine) restoreContentLocked(rec *msgRecord, from model.Message) {
+	rec.msg.Title = from.Title
+	rec.msg.Message = from.Message
+	rec.msg.Category = from.Category
+	rec.bytes = msgBytes(rec.msg)
+	rec.summary = false
+	rec.resumes = make(map[string]*channel.ResumeState)
+	rec.consecTemp = make(map[string]int)
+	rec.inFlight = make(map[string]bool)
+	rec.executing = make(map[string]bool)
+	rec.copyPeers = make(map[string]bool)
+	rec.donePending = make(map[string]time.Time)
+	if e.staleSummaries[rec.msg.ID] == rec {
+		delete(e.staleSummaries, rec.msg.ID)
+	}
+	e.syncCountersLocked(rec)
+}
+
+// fitsLocked aplica M13 a un mensaje que va a ocupar memoria: propios y copias se
+// cuentan aparte, y el contenido ocupa sitio esté pendiente o terminado.
+func (e *Engine) fitsLocked(owner string, pending bool, size int) bool {
+	count, maxCount, used, maxUsed := e.ownedPending, e.cfg.MaxOwned, e.ownedBytes, e.cfg.MaxOwnedBytes
+	if owner != e.self {
+		count, maxCount, used, maxUsed = e.copyPending, e.cfg.MaxCopies, e.copyBytes, e.cfg.MaxCopiesBytes
+	}
+	if pending && count >= maxCount {
+		return false
+	}
+	return used+size <= maxUsed
+}
+
+// takeOwnershipLocked hace dueño a este nodo con un turno más (M8, L5).
+func (e *Engine) takeOwnershipLocked(rec *msgRecord, now time.Time) {
+	e.setOwnerLocked(rec, e.self, rec.msg.Turn+1, now)
+	e.applyTakeoverNextAtLocked(rec, now)
+	e.persistRecordLocked(rec)
+	e.markDirtyLocked(rec)
 }
 
 // markConflictLocked aplica L3: marca como fallidas las entregas que no empezaron,
@@ -626,8 +934,6 @@ func (e *Engine) markConflictLocked(rec *msgRecord, now time.Time) {
 		e.notifyWaitersLocked(rec)
 		return
 	}
-	prevOwned := rec.isOwnedPending(e.self)
-	prevCopy := rec.isCopyPending(e.self)
 	rec.conflict = true
 	reason := conflictErrorText
 	nowStr := model.FormatTime(now)
@@ -642,9 +948,7 @@ func (e *Engine) markConflictLocked(rec *msgRecord, now time.Time) {
 	clear(rec.donePending)
 	rec.nextDoneAt = time.Time{}
 	rec.handoffQueued = false
-	rec.handoffActive = false
-	rec.failoverActive = false
-	e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
+	e.syncCountersLocked(rec)
 	e.persistRecordLocked(rec)
 	e.notifyWaitersLocked(rec)
 	e.markDirtyLocked(rec)
@@ -656,6 +960,21 @@ func (e *Engine) isWindowExpired(m model.Message, now time.Time) bool {
 		return false
 	}
 	return !now.Before(created.Add(e.cfg.MessageTTL))
+}
+
+// mayBeSuperseded informa si otro nodo pudo haber reutilizado ya la clave de m para un
+// mensaje nuevo con el mismo ID. Las operaciones que solo llevan el ID no distinguen
+// uno de otro: con estos mensajes únicamente vale un msg_put, que trae la fecha (M5).
+func (e *Engine) mayBeSuperseded(m *model.Message, now time.Time) bool {
+	created, err := model.ParseTime(m.CreatedAt)
+	if err != nil {
+		return false
+	}
+	margin := min(supersededMargin, e.cfg.MessageTTL/10)
+	if now.Before(created.Add(e.cfg.MessageTTL - margin)) {
+		return false
+	}
+	return m.ID == model.MessageID(m.TokenID, m.IdempotencyKey)
 }
 
 func (e *Engine) isMessageExpired(m model.Message, now time.Time) bool {
@@ -731,10 +1050,18 @@ func (e *Engine) notifyWaitersLocked(rec *msgRecord) {
 	if len(rec.waiters) == 0 {
 		return
 	}
-	res, ready := e.buildResultLocked(rec, e.enabledPeerIDs())
-	if !ready {
+	peers := e.enabledPeerIDs()
+	if _, ready := e.buildResultLocked(rec, peers); ready {
+		e.releaseWaitersLocked(rec, peers)
+	}
+}
+
+// releaseWaitersLocked responde a quienes esperan en /notify con el estado actual.
+func (e *Engine) releaseWaitersLocked(rec *msgRecord, peers []string) {
+	if len(rec.waiters) == 0 {
 		return
 	}
+	res, _ := e.buildResultLocked(rec, peers)
 	waiters := rec.waiters
 	rec.waiters = nil
 	for _, ch := range waiters {
@@ -754,204 +1081,231 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.started = true
 	e.mu.Unlock()
 
-	now := e.now().UTC()
-	var loadedIDs []string
-
 	if e.store != nil {
-		if pending, err := e.store.LoadPendingMessages(); err == nil {
-			e.mu.Lock()
-			for _, m := range pending {
-				rec := e.newRecord(m, now)
-				e.addRecordLocked(rec, now)
-				loadedIDs = append(loadedIDs, m.ID)
-			}
-			e.mu.Unlock()
-		} else {
+		now := e.now().UTC()
+		pending, err := e.store.LoadPendingMessages()
+		if err != nil {
 			e.logger.Error("error cargando mensajes pendientes", "error", err.Error())
 		}
-		if keys, err := e.store.LoadRecentMessageKeys(now.Add(-e.cfg.MessageTTL)); err == nil {
-			e.mu.Lock()
-			for _, k := range keys {
-				if _, exists := e.msgs[k.ID]; exists {
-					continue
-				}
-				m := model.Message{
-					ID:             k.ID,
-					TokenID:        k.TokenID,
-					IdempotencyKey: k.IdempotencyKey,
-					BodyHash:       k.BodyHash,
-					CreatedAt:      k.CreatedAt,
-					ExpiresAt:      k.ExpiresAt,
-					Owner:          k.Owner,
-					Turn:           k.Turn,
-					Deliveries:     k.Deliveries,
-				}
-				rec := e.newRecord(m, now)
-				rec.summary = true // M14: solo metadatos; el contenido permanece en SQLite.
-				rec.bytes = 0
-				e.addRecordLocked(rec, now)
-			}
-			e.mu.Unlock()
-		} else {
+		keys, err := e.store.LoadRecentMessageKeys(now.Add(-e.cfg.MessageTTL))
+		if err != nil {
 			e.logger.Error("error cargando claves recientes", "error", err.Error())
 		}
-	}
-
-	// L11: consultar msg_state a los demás con plazo de 3s antes de reenviar.
-	if len(loadedIDs) > 0 && e.peers != nil {
-		peers := e.peers.EnabledPeers(e.self)
-		if len(peers) > 0 {
-			stateCtx, cancel := context.WithTimeout(ctx, e.cfg.StartupStateTimeout)
-			e.syncStatesFromPeers(stateCtx, peers, loadedIDs)
-			cancel()
+		// L11: consultar msg_state a los demás con plazo de 3s antes de reenviar.
+		if ids := e.loadStored(pending, keys, now); len(ids) > 0 {
+			if peers := e.enabledPeerIDs(); len(peers) > 0 {
+				stateCtx, cancel := context.WithTimeout(ctx, e.cfg.StartupStateTimeout)
+				e.syncStatesFromPeers(stateCtx, peers, ids)
+				cancel()
+			}
 		}
 	}
 
+	unsubscribe := e.state.Subscribe(func([]model.Record) { e.signalLoop() })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.shuttingDown {
+		// Shutdown llegó durante la carga: no queda nadie que cancele después.
+		defer unsubscribe()
+		return nil
+	}
+	e.unsubscribe = unsubscribe
 	e.wg.Add(1)
 	go e.loop()
 	return nil
 }
 
-func (e *Engine) syncStatesFromPeers(ctx context.Context, peers []string, ids []string) map[string]map[string]bool {
-	ownerConfirmed := make(map[string]map[string]bool) // msgID -> peer -> true
-	if len(peers) == 0 || len(ids) == 0 {
-		return ownerConfirmed
+// loadStored pone en memoria lo leído de SQLite y devuelve los ID pendientes.
+func (e *Engine) loadStored(pending []model.Message, keys []store.MessageKeySummary, now time.Time) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var ids []string
+	for _, m := range pending {
+		if cur, exists := e.msgs[m.ID]; exists {
+			// Llegó por msg_put antes de terminar la carga: es más nuevo, pero lo que
+			// este nodo ya envió no se repite.
+			if cur.msg.CreatedAt == m.CreatedAt && cur.msg.BodyHash == m.BodyHash {
+				before := countTerminal(cur.msg.Deliveries)
+				for i := range m.Deliveries {
+					e.mergeDeliveriesLocked(cur, m.Deliveries[i:i+1], m.Deliveries[i].Turn)
+				}
+				e.afterRemoteStatesLocked(cur, before, "", e.enabledPeerIDs(), now)
+			}
+			continue
+		}
+		e.addRecordLocked(e.newRecord(m, now), now)
+		ids = append(ids, m.ID)
 	}
+	for _, k := range keys {
+		if _, exists := e.msgs[k.ID]; exists {
+			continue
+		}
+		rec := e.newRecord(model.Message{
+			ID:             k.ID,
+			TokenID:        k.TokenID,
+			IdempotencyKey: k.IdempotencyKey,
+			BodyHash:       k.BodyHash,
+			CreatedAt:      k.CreatedAt,
+			ExpiresAt:      k.ExpiresAt,
+			Owner:          k.Owner,
+			Turn:           k.Turn,
+			Deliveries:     k.Deliveries,
+		}, now)
+		rec.summary = true // M14: solo metadatos; el contenido permanece en SQLite.
+		rec.bytes = 0
+		e.addRecordLocked(rec, now)
+	}
+	return ids
+}
 
-	type peerResp struct {
-		peer string
-		msgs []MsgStateItem
+// syncStatesFromPeers consulta msg_state a la vez a varios pares y fusiona lo que
+// contesten antes de vencer ctx (L2, L5, L11). Devuelve los ID que cambiaron.
+func (e *Engine) syncStatesFromPeers(ctx context.Context, peers []string, ids []string) map[string]bool {
+	changed := make(map[string]bool)
+	if len(peers) == 0 || len(ids) == 0 {
+		return changed
 	}
+	results := make([][]MsgStateItem, len(peers))
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var results []peerResp
-	for _, p := range peers {
+	for i, p := range peers {
 		wg.Add(1)
-		go func(peer string) {
+		go func() {
 			defer wg.Done()
-			var all []MsgStateItem
-			for start := 0; start < len(ids); start += maxStateBatchIDs {
-				end := start + maxStateBatchIDs
-				if end > len(ids) {
-					end = len(ids)
-				}
-				resp, err := e.peers.SendMsgState(ctx, peer, MsgStateRequest{IDs: ids[start:end]})
+			for chunk := range slices.Chunk(ids, maxStateBatchIDs) {
+				resp, err := e.peers.SendMsgState(ctx, p, MsgStateRequest{IDs: chunk})
 				if err != nil {
-					break
+					return
 				}
-				all = append(all, resp.Messages...)
+				results[i] = append(results[i], resp.Messages...)
 			}
-			if len(all) > 0 {
-				mu.Lock()
-				results = append(results, peerResp{peer: peer, msgs: all})
-				mu.Unlock()
-			}
-		}(p)
+		}()
 	}
 	wg.Wait()
 
-	if len(results) == 0 {
-		return ownerConfirmed
-	}
 	now := e.now().UTC()
+	enabled := e.enabledPeerIDs()
 	e.mu.Lock()
-	for _, pr := range results {
-		for _, it := range pr.msgs {
-			if ownerConfirmed[it.ID] == nil {
-				ownerConfirmed[it.ID] = make(map[string]bool)
+	defer e.mu.Unlock()
+	for i, msgs := range results {
+		for _, it := range msgs {
+			if e.mergeStateItemLocked(peers[i], it, enabled, now) {
+				changed[it.ID] = true
 			}
-			ownerConfirmed[it.ID][pr.peer] = true
-
-			rec, ok := e.msgs[it.ID]
-			if !ok || rec.conflict {
-				continue
-			}
-			prevTurn := rec.msg.Turn
-			prevOwner := rec.msg.Owner
-			prevOwned := rec.isOwnedPending(e.self)
-			prevCopy := rec.isCopyPending(e.self)
-
-			// Fusionar entregas usando el turno anterior antes de actualizar Turn/Owner (L10).
-			e.mergeDeliveriesLocked(rec, prevTurn, it.Deliveries, it.Turn)
-			if incomingOwnershipWins(it.Turn, it.Owner, prevTurn, prevOwner) {
-				rec.msg.Turn = it.Turn
-				rec.msg.Owner = it.Owner
-				rec.lastLeaseAt = now
-			} else if pr.peer == rec.msg.Owner && it.Turn == rec.msg.Turn {
-				// L5: si contesta el propio dueño y lo sigue teniendo, cuenta como renovación.
-				rec.lastLeaseAt = now
-			}
-			e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
-			e.persistRecordLocked(rec)
-			e.notifyWaitersLocked(rec)
-			e.markDirtyLocked(rec)
 		}
 	}
-	e.mu.Unlock()
-	return ownerConfirmed
+	return changed
+}
+
+// mergeStateItemLocked fusiona la respuesta de peer sobre un mensaje (L5, L10, L11).
+func (e *Engine) mergeStateItemLocked(peer string, it MsgStateItem, enabled []string, now time.Time) bool {
+	rec, ok := e.msgs[it.ID]
+	if !ok || rec.conflict || e.mayBeSuperseded(&rec.msg, now) {
+		return false
+	}
+	before := countTerminal(rec.msg.Deliveries)
+	adopt := incomingOwnershipWins(it.Turn, it.Owner, rec.msg.Turn, rec.msg.Owner)
+	if adopt && it.Owner == e.self && reopensFailed(rec.msg.Deliveries, it.Deliveries) {
+		// Este nodo perdió el rastro de un reintento manual suyo (L13). Sin el msg_put no
+		// puede retomarlo: al no renovar ese turno, lo releva quien sí tiene la copia.
+		adopt = false
+	}
+	changed := e.mergeDeliveriesLocked(rec, it.Deliveries, it.Turn)
+	switch {
+	case adopt:
+		e.setOwnerLocked(rec, it.Owner, it.Turn, now)
+		if it.Owner == peer {
+			rec.confirmCopy(peer)
+		}
+		if it.Owner == e.self {
+			e.applyTakeoverNextAtLocked(rec, now)
+		}
+		changed = true
+	case it.Owner == peer && rec.msg.Owner == peer && it.Turn == rec.msg.Turn:
+		// L5: si contesta el propio dueño y lo sigue teniendo, cuenta como renovación.
+		rec.lastLeaseAt = now
+	}
+	if changed {
+		e.afterRemoteStatesLocked(rec, before, peer, enabled, now)
+	} else {
+		e.markDirtyLocked(rec)
+	}
+	return changed
+}
+
+// reopensFailed informa si remote tiene pendiente algo que local da por fallido.
+func reopensFailed(local, remote []model.Delivery) bool {
+	for i := range remote {
+		if remote[i].Status != model.DeliveryPending {
+			continue
+		}
+		for j := range local {
+			if local[j].DestinationID == remote[i].DestinationID && local[j].Status == model.DeliveryFailed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // AcceptAndWait acepta un mensaje (M4–M10, M13) y devuelve el resultado cuando
 // se cumple la primera condición (200, 202, 409 o 422) o pasan 5 segundos (503).
 // Si ctx se cancela, el envío continúa en segundo plano (M10).
 func (e *Engine) AcceptAndWait(ctx context.Context, in AcceptInput) NotifyResult {
+	res, rec, waitCh := e.accept(in)
+	if waitCh == nil {
+		return res
+	}
+	e.signalLoop()
+	return e.waitForResult(ctx, rec, waitCh)
+}
+
+// accept registra el mensaje o localiza el existente. Si waitCh no es nil, el
+// resultado definitivo llegará por él.
+func (e *Engine) accept(in AcceptInput) (NotifyResult, *msgRecord, chan NotifyResult) {
 	now := e.now().UTC()
 	nowStr := model.FormatTime(now)
 	msgID := model.MessageID(in.TokenID, in.IdempotencyKey)
 	bodyHash := model.BodyHash(in.Title, in.Message, in.Category)
 	peers := e.enabledPeerIDs()
-
-	e.mu.Lock()
-	if e.shuttingDown {
-		e.mu.Unlock()
+	reject := func(status int, code, text string) (NotifyResult, *msgRecord, chan NotifyResult) {
 		return NotifyResult{
-			HTTPStatus:     503,
-			ErrorCode:      "unavailable",
-			ErrorMessage:   "el nodo se está apagando",
+			HTTPStatus:     status,
+			ErrorCode:      code,
+			ErrorMessage:   text,
 			ID:             msgID,
 			IdempotencyKey: in.IdempotencyKey,
-		}
+		}, nil, nil
 	}
 
-	if existing, exists := e.msgs[msgID]; exists {
-		if !e.isWindowExpired(existing.msg, now) {
-			// L3 / M7: misma clave dentro de la ventana de 24h.
-			if existing.msg.BodyHash != bodyHash || existing.conflict {
-				e.mu.Unlock()
-				return NotifyResult{
-					HTTPStatus:     409,
-					ErrorCode:      "idempotency_conflict",
-					ErrorMessage:   "la misma clave de idempotencia se usó con otro contenido",
-					ID:             msgID,
-					IdempotencyKey: in.IdempotencyKey,
-				}
-			}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.shuttingDown {
+		return reject(503, "unavailable", "el nodo se está apagando")
+	}
 
-			// M8: si solo tenemos copia y la reserva venció, tomar propiedad y tratarlo como propio
-			// (esperar hasta 5s y dar 202 solo cuando otro nodo vivo confirme la copia).
-			if existing.msg.Owner != e.self && existing.msg.Status() == model.MessagePending {
-				if e.isLeaseExpiredLocked(existing, e.state.Snapshot(), now) {
-					prevCopy := existing.isCopyPending(e.self)
-					existing.msg.Owner = e.self
-					existing.msg.Turn++
-					existing.copyPeers = make(map[string]bool)
-					existing.nextCopyAt = time.Time{}
-					existing.lastLeaseAt = now
-					existing.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-					existing.failoverActive = false
-					e.applyTakeoverNextAtLocked(existing, now)
-					e.updateCountersDeltaLocked(existing, false, prevCopy)
-					e.persistRecordLocked(existing)
-					waitCh := make(chan NotifyResult, 1)
-					existing.waiters = append(existing.waiters, waitCh)
-					e.markDirtyLocked(existing)
-					e.mu.Unlock()
-					e.signalLoop()
-					return e.waitForResult(ctx, waitCh, msgID, in.IdempotencyKey)
+	existing, exists := e.msgs[msgID]
+	if exists && !e.isWindowExpired(existing.msg, now) {
+		// L3 / M7: misma clave dentro de la ventana de 24h.
+		if existing.msg.BodyHash != bodyHash || existing.conflict {
+			return reject(409, "idempotency_conflict", "la misma clave de idempotencia se usó con otro contenido")
+		}
+		if existing.msg.Status() == model.MessagePending {
+			switch {
+			case existing.summary:
+				// Un resumen pendiente (el contenido guardado no se pudo leer) no se puede
+				// enviar: la repetición trae el mismo contenido y permite retomarlo (M14).
+				size := msgBytes(model.Message{Title: in.Title, Message: in.Message, Category: in.Category, IdempotencyKey: in.IdempotencyKey})
+				if !e.fitsLocked(e.self, true, size) {
+					return reject(503, "queue_full", "la cola de mensajes está llena")
 				}
-				// M8: reserva del dueño sigue vigente -> 202 (este nodo y el dueño lo tienen).
+				e.restoreContentLocked(existing, model.Message{Title: in.Title, Message: in.Message, Category: in.Category})
+				e.takeOwnershipLocked(existing, now)
+			case existing.msg.Owner != e.self && e.isLeaseExpiredLocked(existing, e.state.Snapshot(), now):
+				// M8: la reserva venció: tomar propiedad y tratarlo como propio.
+				e.takeOwnershipLocked(existing, now)
+			case existing.msg.Owner != e.self:
+				// M8: reserva del dueño vigente -> 202 (este nodo y el dueño lo tienen).
 				sent, failed, pending := existing.msg.Counts()
-				e.mu.Unlock()
 				return NotifyResult{
 					HTTPStatus:     202,
 					ID:             msgID,
@@ -960,38 +1314,23 @@ func (e *Engine) AcceptAndWait(ctx context.Context, in AcceptInput) NotifyResult
 					Sent:           sent,
 					Failed:         failed,
 					Pending:        pending,
-				}
+				}, nil, nil
 			}
-
-			res, ready := e.buildResultLocked(existing, peers)
-			if ready {
-				e.mu.Unlock()
-				return res
-			}
-			waitCh := make(chan NotifyResult, 1)
-			existing.waiters = append(existing.waiters, waitCh)
-			e.markDirtyLocked(existing)
-			e.mu.Unlock()
-			e.signalLoop()
-			return e.waitForResult(ctx, waitCh, msgID, in.IdempotencyKey)
 		}
-		// M5: venció la ventana de 24h; caer a crear un mensaje nuevo archivando el anterior.
+		if res, ready := e.buildResultLocked(existing, peers); ready {
+			return res, nil, nil
+		}
+		waitCh := make(chan NotifyResult, 1)
+		existing.waiters = append(existing.waiters, waitCh)
+		e.markDirtyLocked(existing)
+		return NotifyResult{}, existing, waitCh
 	}
 
 	// M6: resolver destinos habilitados de la ruta (token, categoría).
 	dests := e.state.Snapshot().DestinationsFor(in.TokenID, in.Category)
 	if len(dests) == 0 {
-		e.mu.Unlock()
-		return NotifyResult{
-			HTTPStatus:     422,
-			ErrorCode:      "no_destinations",
-			ErrorMessage:   "no hay destinos habilitados para este token y categoría",
-			ID:             msgID,
-			IdempotencyKey: in.IdempotencyKey,
-		}
+		return reject(422, "no_destinations", "no hay destinos habilitados para este token y categoría")
 	}
-
-	// M13: comprobar capacidad de mensajes propios pendientes.
 	dels := make([]model.Delivery, len(dests))
 	for i, dv := range dests {
 		dels[i] = model.Delivery{
@@ -1018,36 +1357,26 @@ func (e *Engine) AcceptAndWait(ctx context.Context, in AcceptInput) NotifyResult
 		Turn:           0,
 		Deliveries:     dels,
 	}
-	size := msgBytes(msg)
-	if e.ownedPending >= e.cfg.MaxOwned || e.ownedBytes+size > e.cfg.MaxOwnedBytes {
-		e.mu.Unlock()
-		return NotifyResult{
-			HTTPStatus:     503,
-			ErrorCode:      "queue_full",
-			ErrorMessage:   "la cola de mensajes está llena",
-			ID:             msgID,
-			IdempotencyKey: in.IdempotencyKey,
-		}
+	// M13: comprobar capacidad de mensajes propios.
+	if !e.fitsLocked(e.self, true, msgBytes(msg)) {
+		return reject(503, "queue_full", "la cola de mensajes está llena")
 	}
 
-	waitCh := make(chan NotifyResult, 1)
-	if oldRec, exists := e.msgs[msgID]; exists {
-		// M5: archivar el anterior de hace >24h y crear el nuevo.
-		e.archiveAndReplaceLocked(oldRec, msg, "", now)
-		e.msgs[msgID].waiters = append(e.msgs[msgID].waiters, waitCh)
+	var rec *msgRecord
+	if exists {
+		// M5: archivar el anterior de hace más de 24h y crear el nuevo.
+		rec = e.archiveAndReplaceLocked(existing, msg, now)
 	} else {
-		rec := e.newRecord(msg, now)
-		rec.waiters = append(rec.waiters, waitCh)
+		rec = e.newRecord(msg, now)
 		e.addRecordLocked(rec, now)
 		e.persistRecordLocked(rec)
 	}
-	e.mu.Unlock()
-
-	e.signalLoop()
-	return e.waitForResult(ctx, waitCh, msgID, in.IdempotencyKey)
+	waitCh := make(chan NotifyResult, 1)
+	rec.waiters = append(rec.waiters, waitCh)
+	return NotifyResult{}, rec, waitCh
 }
 
-func (e *Engine) waitForResult(ctx context.Context, waitCh chan NotifyResult, msgID, idemKey string) NotifyResult {
+func (e *Engine) waitForResult(ctx context.Context, rec *msgRecord, waitCh chan NotifyResult) NotifyResult {
 	timer := time.NewTimer(e.cfg.notifyWait)
 	defer timer.Stop()
 
@@ -1055,126 +1384,81 @@ func (e *Engine) waitForResult(ctx context.Context, waitCh chan NotifyResult, ms
 	case res := <-waitCh:
 		return res
 	case <-timer.C:
-		return e.removeWaiterAndSnapshot(waitCh, msgID, idemKey)
 	case <-ctx.Done():
 		// M10: si el cliente corta la conexión, el envío continúa.
-		return e.removeWaiterAndSnapshot(waitCh, msgID, idemKey)
 	}
-}
 
-func (e *Engine) removeWaiterAndSnapshot(waitCh chan NotifyResult, msgID, idemKey string) NotifyResult {
 	peers := e.enabledPeerIDs()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	rec, ok := e.msgs[msgID]
-	if !ok {
-		return NotifyResult{
-			HTTPStatus:     503,
-			ID:             msgID,
-			IdempotencyKey: idemKey,
-			Status:         "pending",
-		}
+	if i := slices.Index(rec.waiters, waitCh); i >= 0 {
+		rec.waiters = slices.Delete(rec.waiters, i, i+1)
+		res, _ := e.buildResultLocked(rec, peers)
+		e.markDirtyLocked(rec)
+		return res
 	}
-	found := false
-	for i, ch := range rec.waiters {
-		if ch == waitCh {
-			rec.waiters = slices.Delete(rec.waiters, i, i+1)
-			found = true
-			break
-		}
-	}
-	if !found {
-		// notifyWaitersLocked ya sacó waitCh y envió el resultado.
-		select {
-		case res := <-waitCh:
-			return res
-		default:
-		}
-	}
-	res, _ := e.buildResultLocked(rec, peers)
-	return res
+	// Quien sacó waitCh de la lista ya dejó el resultado en él.
+	return <-waitCh
 }
 
 // RetryMessage vuelve a poner en pendiente los destinos fallidos de un mensaje (L13, M14).
 func (e *Engine) RetryMessage(id string) (model.Message, error) {
-	e.mu.Lock()
-	rec, ok := e.msgs[id]
-	needLoad := !ok || rec.summary
-	e.mu.Unlock()
-
-	var loaded model.Message
-	var loadedOK bool
-	if needLoad && e.store != nil {
-		m, found, err := e.store.GetMessage(id)
+	var loaded *model.Message
+	for {
+		out, needContent, err := e.retry(id, loaded)
 		if err != nil {
 			return model.Message{}, err
 		}
-		if found {
-			loaded = m
-			loadedOK = true
+		if !needContent {
+			e.signalLoop()
+			return out, nil
 		}
-	}
-
-	e.mu.Lock()
-	rec, ok = e.msgs[id]
-	if !ok {
-		if !loadedOK {
-			e.mu.Unlock()
+		if loaded != nil || e.store == nil {
 			return model.Message{}, ErrNotFound
 		}
-		rec = e.newRecord(loaded, e.now().UTC())
-		e.addRecordLocked(rec, e.now().UTC())
-	} else if rec.summary {
-		if !loadedOK {
-			e.mu.Unlock()
+		// El contenido se lee fuera del candado: SQLite nunca bloquea el motor (S1).
+		m, found, err := e.store.GetMessage(id)
+		if err != nil {
+			return model.Message{}, fmt.Errorf("leer el mensaje a reintentar: %w", err)
+		}
+		if !found {
 			return model.Message{}, ErrNotFound
 		}
-		// Restaurar contenido desde SQLite antes de reintentar (M14).
-		rec.msg.Title = loaded.Title
-		rec.msg.Message = loaded.Message
-		rec.msg.Category = loaded.Category
-		rec.bytes = msgBytes(rec.msg)
-		rec.summary = false
-		rec.resumes = make(map[string]*channel.ResumeState)
-		rec.consecTemp = make(map[string]int)
-		rec.inFlight = make(map[string]bool)
-		rec.executing = make(map[string]bool)
-		rec.copyPeers = make(map[string]bool)
+		loaded = &m
 	}
-	if rec.conflict {
-		e.mu.Unlock()
-		return model.Message{}, ErrNothingToRetry
-	}
+}
 
-	hasFailed := false
-	for _, d := range rec.msg.Deliveries {
-		if d.Status == model.DeliveryFailed {
-			hasFailed = true
-			break
-		}
-	}
-	if !hasFailed {
-		e.mu.Unlock()
-		return model.Message{}, ErrNothingToRetry
-	}
-
+// retry aplica L13. Devuelve needContent si el mensaje no está en memoria con su
+// contenido y loaded no sirve para completarlo.
+func (e *Engine) retry(id string, loaded *model.Message) (out model.Message, needContent bool, err error) {
 	now := e.now().UTC()
 	nowStr := model.FormatTime(now)
-	prevOwned := rec.isOwnedPending(e.self)
-	prevCopy := rec.isCopyPending(e.self)
 
-	rec.msg.Owner = e.self
-	rec.msg.Turn++
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rec, ok := e.msgs[id]
+	switch {
+	case !ok && loaded == nil:
+		return model.Message{}, true, nil
+	case !ok:
+		if !hasDeliveryIn(loaded.Deliveries, model.DeliveryFailed) {
+			return model.Message{}, false, ErrNothingToRetry
+		}
+		rec = e.newRecord(*loaded, now)
+		e.addRecordLocked(rec, now)
+	case rec.conflict || !hasDeliveryIn(rec.msg.Deliveries, model.DeliveryFailed):
+		return model.Message{}, false, ErrNothingToRetry
+	case rec.summary:
+		if loaded == nil || loaded.BodyHash != rec.msg.BodyHash || loaded.CreatedAt != rec.msg.CreatedAt {
+			return model.Message{}, true, nil
+		}
+		e.restoreContentLocked(rec, *loaded)
+	}
+
+	wasOwner := rec.msg.Owner == e.self
 	rec.msg.ExpiresAt = model.FormatTime(now.Add(e.cfg.MessageTTL))
-	rec.copyPeers = make(map[string]bool)
-	rec.nextCopyAt = time.Time{}
-	rec.consecTemp = make(map[string]int)
-	rec.handoffQueued = false
-	rec.handoffActive = false
-	rec.failoverActive = false
-	rec.lastLeaseAt = now
-	rec.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-
+	clear(rec.donePending)
+	rec.nextDoneAt = time.Time{}
 	for i := range rec.msg.Deliveries {
 		d := &rec.msg.Deliveries[i]
 		if d.Status == model.DeliveryFailed {
@@ -1187,208 +1471,184 @@ func (e *Engine) RetryMessage(id string) (model.Message, error) {
 			delete(rec.resumes, d.DestinationID)
 		}
 	}
-	e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
+	e.setOwnerLocked(rec, e.self, rec.msg.Turn+1, now)
+	if !wasOwner {
+		e.applyTakeoverNextAtLocked(rec, now)
+	}
 	e.persistRecordLocked(rec)
 	e.markDirtyLocked(rec)
-	out := rec.msg.Clone()
-	e.mu.Unlock()
-
-	e.signalLoop()
-	return out, nil
+	return rec.msg.Clone(), false, nil
 }
 
-// Shutdown realiza el apagado ordenado (L12):
-// rechaza nuevos /notify y copias (503/disabled), no empieza envíos nuevos,
-// espera hasta ShutdownWait los envíos que ya están ejecutándose, cede los
-// pendientes en paralelo con presupuesto acotado (<=25s total), guarda el nuevo
-// dueño y vacía SQLite.
+// Shutdown realiza el apagado ordenado (L12): rechaza /notify y copias, no empieza
+// envíos, espera los que ya están en curso, cede los pendientes y vacía SQLite. Cada
+// fase tiene su parte de los 25 segundos, para que un canal o un nodo que no contesta
+// no deje sin tiempo a la escritura en disco.
 func (e *Engine) Shutdown(ctx context.Context) error {
-	start := e.now()
-	e.mu.Lock()
-	e.shuttingDown = true
-	peers := e.enabledPeerIDs()
-	// Despertar inmediatamente a quienes esperen en /notify.
-	for _, rec := range e.active {
-		if len(rec.waiters) > 0 {
-			res, _ := e.buildResultLocked(rec, peers)
-			waiters := rec.waiters
-			rec.waiters = nil
-			for _, ch := range waiters {
-				ch <- res
-				close(ch)
-			}
-		}
+	start := time.Now()
+	left := func(until time.Duration) time.Duration { return until - time.Since(start) }
+	ctx, cancelTotal := context.WithTimeout(ctx, shutdownTotal)
+	defer cancelTotal()
+
+	unsubscribe := e.beginShutdown()
+	if unsubscribe != nil {
+		unsubscribe()
 	}
-	// Vaciar trabajos en cola que aún no comenzaron (no cuentan como en curso).
-	for _, p := range e.pools {
-		for _, job := range p.queue {
-			if rec, ok := e.msgs[job.msgID]; ok {
-				delete(rec.inFlight, job.destID)
-			}
-		}
-		p.queue = nil
-	}
-	busy := e.executingCount > 0
-	e.mu.Unlock()
 	e.signalLoop()
 
-	// Esperar hasta ShutdownWait solo a los envíos que ya estaban ejecutándose.
-	if busy {
-		waitDeadline := time.NewTimer(e.cfg.ShutdownWait)
-		defer waitDeadline.Stop()
-		for busy {
-			select {
-			case <-e.execDoneCh:
-				e.mu.Lock()
-				busy = e.executingCount > 0
-				e.mu.Unlock()
-			case <-waitDeadline.C:
-				busy = false
-			case <-ctx.Done():
-				busy = false
-			}
-		}
+	if !e.waitSends(ctx, e.cfg.ShutdownWait) {
+		// El canal no terminó a tiempo: se corta la conexión y el mensaje se cede.
+		e.sendCancel()
+		e.waitSends(ctx, shutdownCancelGrace)
 	}
 
 	// Ceder los mensajes propios pendientes al siguiente nodo que responda.
-	if e.peers != nil {
-		snap := e.state.Snapshot()
-		orderedPeers := e.circularPeers(snap, e.peers.EnabledPeers(e.self))
-		if len(orderedPeers) > 0 {
-			e.mu.Lock()
-			var toHandoff []model.Message
-			for _, rec := range e.msgs {
-				if rec.isOwnedPending(e.self) && !rec.summary {
-					m := rec.msg.Clone()
-					m.Turn++
-					toHandoff = append(toHandoff, m)
-				}
-			}
-			e.mu.Unlock()
-
-			if len(toHandoff) > 0 {
-				elapsed := e.now().Sub(start)
-				handoffBudget := 20*time.Second - elapsed
-				if handoffBudget > 10*time.Second {
-					handoffBudget = 10 * time.Second
-				}
-				if handoffBudget < time.Second {
-					handoffBudget = time.Second
-				}
-				hoCtx, hoCancel := context.WithTimeout(ctx, handoffBudget)
-				e.shutdownHandoff(hoCtx, toHandoff, orderedPeers)
-				hoCancel()
-			}
+	if peers := e.circularPeers(e.state.Snapshot(), e.enabledPeerIDs()); len(peers) > 0 {
+		if budget := left(shutdownHandoffEnd); budget > 0 {
+			hoCtx, hoCancel := context.WithTimeout(ctx, budget)
+			e.shutdownHandoff(hoCtx, peers)
+			hoCancel()
 		}
 	}
 
 	e.cancel()
-	e.wg.Wait()
+	wgDone := make(chan struct{})
+	go func() {
+		e.wg.Wait()
+		close(wgDone)
+	}()
+	drain := time.NewTimer(shutdownDrainGrace)
+	defer drain.Stop()
+	select {
+	case <-wgDone:
+	case <-drain.C:
+		e.logger.Warn("el cierre continúa sin esperar a tareas en segundo plano que no terminan")
+	case <-ctx.Done():
+	}
 
 	if e.store != nil {
-		flushBudget := 25*time.Second - e.now().Sub(start)
-		if flushBudget < time.Second {
-			flushBudget = time.Second
+		if err := e.store.Flush(ctx); err != nil {
+			return fmt.Errorf("vaciar la escritura al apagar: %w", err)
 		}
-		flushCtx, flushCancel := context.WithTimeout(ctx, flushBudget)
-		_ = e.store.Flush(flushCtx)
-		flushCancel()
 	}
 	return nil
 }
 
-func (e *Engine) shutdownHandoff(ctx context.Context, msgs []model.Message, peers []string) {
-	var deadMu sync.Mutex
-	dead := make(map[string]bool)
-
-	workers := maxShutdownHandoffConc
-	if workers > len(msgs) {
-		workers = len(msgs)
+// beginShutdown cierra la entrada, responde a quienes esperan y descarta los trabajos
+// que no habían empezado.
+func (e *Engine) beginShutdown() (unsubscribe func()) {
+	peers := e.enabledPeerIDs()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.shuttingDown = true
+	unsubscribe, e.unsubscribe = e.unsubscribe, nil
+	for _, rec := range e.active {
+		e.releaseWaitersLocked(rec, peers)
 	}
-	jobsCh := make(chan model.Message, len(msgs))
-	for _, m := range msgs {
-		jobsCh <- m
+	for _, p := range e.pools {
+		for _, job := range p.queue {
+			delete(job.rec.inFlight, job.destID)
+		}
+		p.queue = nil
 	}
-	close(jobsCh)
+	return unsubscribe
+}
 
+// waitSends espera a que no quede ningún envío ejecutándose y devuelve si lo logró.
+func (e *Engine) waitSends(ctx context.Context, limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	for {
+		e.mu.Lock()
+		busy := e.executingCount > 0
+		e.mu.Unlock()
+		if !busy {
+			return true
+		}
+		select {
+		case <-e.execDoneCh:
+		case <-timer.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// shutdownHandoff cede en paralelo todos los mensajes propios pendientes.
+func (e *Engine) shutdownHandoff(ctx context.Context, peers []string) {
+	e.mu.Lock()
+	targets := make([]handoffTarget, 0, e.ownedPending)
+	for rec := range e.owned {
+		if rec.isOwnedPending(e.self) {
+			targets = append(targets, handoffTarget{rec: rec, msg: handoffMessage(rec)})
+		}
+	}
+	e.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	dead := &deadPeers{}
+	jobs := make(chan handoffTarget, len(targets))
+	for _, t := range targets {
+		jobs <- t
+	}
+	close(jobs)
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
+	for range min(maxHandoffConcurrency, len(targets)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for m := range jobsCh {
+			for t := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
-				acceptedBy := ""
-				// Intentar primero los nodos que no fallaron aún en el apagado.
-				for _, peer := range peers {
-					if ctx.Err() != nil {
-						return
-					}
-					deadMu.Lock()
-					isDead := dead[peer]
-					deadMu.Unlock()
-					if isDead {
-						continue
-					}
-					candidate := m.Clone()
-					candidate.Owner = peer
-					reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-					resp, err := e.peers.SendMsgPut(reqCtx, peer, MsgPutRequest{Message: candidate})
-					cancel()
-					if err == nil && resp.Stored {
-						acceptedBy = peer
-						break
-					}
-					if !IsPeerError(err, PeerErrConflict) && !IsPeerError(err, PeerErrStale) {
-						deadMu.Lock()
-						dead[peer] = true
-						deadMu.Unlock()
-					}
-				}
-				if acceptedBy != "" {
-					now := e.now().UTC()
-					e.mu.Lock()
-					if rec, ok := e.msgs[m.ID]; ok && incomingOwnershipWins(m.Turn, acceptedBy, rec.msg.Turn, rec.msg.Owner) {
-						prevOwned := rec.isOwnedPending(e.self)
-						prevCopy := rec.isCopyPending(e.self)
-						rec.msg.Owner = acceptedBy
-						rec.msg.Turn = m.Turn
-						rec.lastLeaseAt = now
-						e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
-						e.persistRecordLocked(rec)
-					}
-					e.mu.Unlock()
-				}
+				e.runHandoff(ctx, t, peers, dead, 2*time.Second)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-func (e *Engine) isLeaseExpiredLocked(rec *msgRecord, snap *state.Snapshot, now time.Time) bool {
-	if e.peers == nil {
-		return false
+// failoverRankLocked devuelve la posición de este nodo en el orden circular desde el
+// dueño (L5), o 0 si no está habilitado para relevarlo.
+func (e *Engine) failoverRankLocked(snap *state.Snapshot, owner string) int {
+	if e.rankSnap != snap || e.rankCache == nil {
+		e.rankSnap = snap
+		e.rankCache = make(map[string]int)
 	}
-	order := snap.EnabledNodesCircular(rec.msg.Owner)
+	if rank, ok := e.rankCache[owner]; ok {
+		return rank
+	}
 	rank := 0
-	for i, nv := range order {
+	for i, nv := range snap.EnabledNodesCircular(owner) {
 		if nv.Record.ID == e.self {
 			rank = i + 1
 			break
 		}
 	}
+	e.rankCache[owner] = rank
+	return rank
+}
+
+// failoverAtLocked devuelve cuándo le toca a este nodo relevar al dueño (L5).
+func (e *Engine) failoverAtLocked(rec *msgRecord, snap *state.Snapshot) (time.Time, bool) {
+	rank := e.failoverRankLocked(snap, rec.msg.Owner)
 	if rank == 0 {
-		return false
+		return time.Time{}, false
 	}
-	timeout := time.Duration(rank) * e.cfg.FailoverStep
-	return !now.Before(rec.lastLeaseAt.Add(timeout))
+	return rec.lastLeaseAt.Add(time.Duration(rank) * e.cfg.FailoverStep), true
+}
+
+func (e *Engine) isLeaseExpiredLocked(rec *msgRecord, snap *state.Snapshot, now time.Time) bool {
+	at, ok := e.failoverAtLocked(rec, snap)
+	return ok && !now.Before(at)
 }
 
 func (e *Engine) loop() {
 	defer e.wg.Done()
 
+	immediate := 0
 	for {
 		nextWake := e.step()
 		if e.ctx.Err() != nil {
@@ -1403,15 +1663,13 @@ func (e *Engine) loop() {
 			continue
 		}
 		wait := nextWake.Sub(e.now().UTC())
-		if wait <= 0 {
-			// Si hay trabajo ya listo en dirtyIDs, procesar; si no, ceder un tick mínimo.
-			e.mu.Lock()
-			hasDirty := len(e.dirtyIDs) > 0
-			e.mu.Unlock()
-			if hasDirty {
-				continue
-			}
-			wait = persistCheckInterval
+		if wait > 0 {
+			immediate = 0
+		} else if immediate++; immediate <= 3 {
+			continue
+		} else {
+			// Un plazo que sigue vencido tras varias pasadas no debe ocupar el procesador.
+			wait = 50 * time.Millisecond
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -1425,353 +1683,370 @@ func (e *Engine) loop() {
 	}
 }
 
+func (e *Engine) hasLeaseableLocked(enabled bool, now time.Time) bool {
+	for rec := range e.owned {
+		if e.isLeaseableLocked(rec, enabled, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isLeaseableLocked(rec *msgRecord, enabled bool, now time.Time) bool {
+	if rec.conflict || rec.summary || rec.msg.Owner != e.self {
+		return false
+	}
+	if rec.msg.Status() == model.MessagePending {
+		// N16: mientras intenta ceder por estar deshabilitado, no renueva la reserva.
+		return enabled || rec.disabledFallback
+	}
+	return rec.hasPendingDone(now)
+}
+
+func (e *Engine) collectLeaseTargetsLocked(enabled bool, now time.Time) []leaseTarget {
+	out := make([]leaseTarget, 0, len(e.owned))
+	for rec := range e.owned {
+		if e.isLeaseableLocked(rec, enabled, now) {
+			out = append(out, leaseTarget{
+				rec:  rec,
+				item: MsgLeaseItem{ID: rec.msg.ID, Turn: rec.msg.Turn},
+			})
+		}
+	}
+	return out
+}
+
+// stepView es lo que una pasada del bucle ve de la configuración.
+type stepView struct {
+	now     time.Time
+	snap    *state.Snapshot
+	enabled bool
+	retired bool
+	peers   []string // habilitados, sin orden de relevo
+}
+
+// step hace una pasada: replanifica los mensajes que cambiaron o cuyo plazo venció y
+// devuelve cuándo hace falta la siguiente. No espera a la red ni al disco.
 func (e *Engine) step() time.Time {
-	now := e.now().UTC()
-	nowStr := model.FormatTime(now)
-	snap := e.state.Snapshot()
-	enabled := e.isEnabled()
-
-	var peers []string
-	if e.peers != nil {
-		peers = e.peers.EnabledPeers(e.self)
+	e.steps.Add(1)
+	v := stepView{
+		now:     e.now().UTC(),
+		snap:    e.state.Snapshot(),
+		enabled: e.isEnabled(),
+		retired: e.isRetired(),
+		peers:   e.enabledPeerIDs(),
 	}
-	circular := e.circularPeers(snap, peers)
-
-	var jobs []sendJob
-	var copyTargets []struct {
-		msg   model.Message
-		peers []string
-	}
-	var leaseItems []MsgLeaseItem
-	var doneTargets []struct {
-		req   MsgDoneRequest
-		msg   model.Message
-		peers []string
-	}
-	var failoverIDs []string
-	var handoffMsgs []model.Message
 
 	e.mu.Lock()
-	shuttingDown := e.shuttingDown
+	defer e.mu.Unlock()
 
 	// Purgar resúmenes que ya cumplieron 24h desde su creación (M14).
-	for len(e.purgeQ) > 0 && !now.Before(e.purgeQ[0].purgeAt) {
+	for len(e.purgeQ) > 0 && !v.now.Before(e.purgeQ[0].purgeAt) {
 		it := heap.Pop(&e.purgeQ).(purgeItem)
-		if rec, ok := e.msgs[it.id]; ok && rec.summary && e.isWindowExpired(rec.msg, now) {
+		if rec, ok := e.msgs[it.id]; ok && rec == it.rec && rec.summary {
+			e.uncountRecordLocked(rec)
 			delete(e.msgs, it.id)
 		}
 	}
 
-	// Si cambió el snapshot o la lista de peers, re-evaluar todos los activos una vez (E7, L2, L5).
-	if snap != e.lastSnap || !slices.Equal(peers, e.lastPeers) {
-		e.lastSnap = snap
-		e.lastPeers = slices.Clone(peers)
-		for _, rec := range e.active {
-			if !rec.dirty {
-				rec.dirty = true
-				e.dirtyIDs[rec.msg.ID] = struct{}{}
-			}
+	e.noticeConfigChangeLocked(v)
+
+	var failovers []*msgRecord
+	e.stepSeq++
+	for _, rec := range e.takeDueLocked(v.now) {
+		if rec.stepSeq == e.stepSeq || !rec.active {
+			continue
+		}
+		rec.stepSeq = e.stepSeq
+		wake, failover := e.planRecordLocked(rec, v)
+		if failover {
+			failovers = append(failovers, rec)
+		}
+		if rec.active {
+			e.setWakeLocked(rec, wake)
 		}
 	}
+	if len(failovers) > 0 {
+		e.launchFailoverBatch(failovers, v.peers)
+	}
 
-	// Recoger solo los mensajes marcados como dirty o cuyo nextWake ya venció.
-	toProcess := make([]*msgRecord, 0, len(e.dirtyIDs))
+	next := e.planLeasesLocked(v)
+	if len(e.wakeQ) > 0 {
+		next = earliest(next, e.wakeQ[0].nextWake)
+	}
+	if len(e.purgeQ) > 0 {
+		next = earliest(next, e.purgeQ[0].purgeAt)
+	}
+	if len(e.active) > 0 {
+		// Un cambio de nodos habilitados que no pase por la configuración se nota aquí.
+		next = earliest(next, v.now.Add(e.cfg.LeaseInterval))
+	}
+	return next
+}
+
+// earliest devuelve el menor de dos instantes sin contar los que están vacíos.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
+// noticeConfigChangeLocked replanifica todo lo activo cuando cambian la configuración
+// o los nodos habilitados (E7, L2, L5, N16).
+func (e *Engine) noticeConfigChangeLocked(v stepView) {
+	peersChanged := !slices.Equal(v.peers, e.lastPeers)
+	enabledChanged := !e.hasLastEnabled || e.lastEnabled != v.enabled
+	if v.snap == e.lastSnap && !peersChanged && !enabledChanged {
+		return
+	}
+	newPeer := slices.ContainsFunc(v.peers, func(p string) bool { return !slices.Contains(e.lastPeers, p) })
+	e.lastSnap = v.snap
+	e.lastPeers = slices.Clone(v.peers)
+	e.lastEnabled = v.enabled
+	e.hasLastEnabled = true
+	for _, rec := range e.active {
+		if v.enabled || newPeer {
+			// N16: hay a quién volver a ofrecérselo, o ya no hace falta cederlo.
+			rec.disabledFallback = false
+		}
+		e.markDirtyLocked(rec)
+	}
+}
+
+// takeDueLocked saca los registros marcados y los que cumplieron su plazo.
+func (e *Engine) takeDueLocked(now time.Time) []*msgRecord {
+	due := make([]*msgRecord, 0, len(e.dirtyIDs))
 	for id := range e.dirtyIDs {
 		delete(e.dirtyIDs, id)
 		if rec, ok := e.active[id]; ok {
 			rec.dirty = false
-			toProcess = append(toProcess, rec)
+			due = append(due, rec)
 		}
 	}
 	for len(e.wakeQ) > 0 && !now.Before(e.wakeQ[0].nextWake) {
 		rec := heap.Pop(&e.wakeQ).(*msgRecord)
-		if rec.active && !rec.dirty {
-			toProcess = append(toProcess, rec)
+		rec.nextWake = time.Time{}
+		due = append(due, rec)
+	}
+	return due
+}
+
+// planRecordLocked decide qué necesita ahora un mensaje, lo pone en marcha y devuelve
+// cuándo hay que volver a mirarlo. Todo lo que quede esperando a una petición o a un
+// envío en curso se replanifica cuando ese trabajo termina.
+func (e *Engine) planRecordLocked(rec *msgRecord, v stepView) (wake time.Time, failover bool) {
+	now := v.now
+	e.notifyWaitersLocked(rec)
+
+	// L3: un mensaje en conflicto no se envía, no se reserva y no se releva.
+	if rec.conflict {
+		return e.tryReleaseLocked(rec, now), false
+	}
+
+	// E8: caducidad a las 24h (o desde el último reintento manual). Lo que se está
+	// enviando ahora mismo espera a su resultado (L10).
+	if rec.msg.Status() == model.MessagePending {
+		if e.isMessageExpired(rec.msg, now) {
+			if expirePending(&rec.msg, rec.executing, now) {
+				e.localStatesChangedLocked(rec, v.peers, now)
+			}
+		} else if exp, err := model.ParseTime(rec.msg.ExpiresAt); err == nil {
+			wake = earliest(wake, exp)
 		}
 	}
 
-	for _, rec := range toProcess {
-		var recWake time.Time
-		updateRecWake := func(t time.Time) {
-			if t.IsZero() {
-				return
-			}
-			if recWake.IsZero() || t.Before(recWake) {
-				recWake = t
-			}
-		}
+	wake = earliest(wake, e.planDoneLocked(rec, v))
 
-		// L3: conflicto: solo notificar waiters y comprobar si se puede resumir/purgar.
-		if rec.conflict {
-			e.notifyWaitersLocked(rec)
-			if len(rec.waiters) == 0 && !rec.hasAnyExecuting() && !rec.hasAnyInFlight() {
-				if e.isPersisted(rec.msg.ID) {
-					e.summarizeAndDeactivateLocked(rec, now)
-					continue
-				}
-				updateRecWake(now.Add(persistCheckInterval))
-			}
-			e.setWakeLocked(rec, recWake)
-			continue
-		}
+	if rec.msg.Status() != model.MessagePending {
+		return earliest(wake, e.tryReleaseLocked(rec, now)), false
+	}
 
-		// E8: caducidad a las 24h (o desde el último reintento manual).
-		if rec.msg.Status() == model.MessagePending {
-			if e.isMessageExpired(rec.msg, now) {
-				prevOwned := rec.isOwnedPending(e.self)
-				prevCopy := rec.isCopyPending(e.self)
-				reason := "caducado"
-				for i := range rec.msg.Deliveries {
-					d := &rec.msg.Deliveries[i]
-					if d.Status == model.DeliveryPending {
-						d.Status = model.DeliveryFailed
-						d.LastError = &reason
-						d.UpdatedAt = nowStr
-					}
-				}
-				e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
-				e.persistRecordLocked(rec)
-				e.notifyWaitersLocked(rec)
-				if len(peers) > 0 {
-					e.markDonePendingLocked(rec, peers, now)
-				}
-			} else if exp, err := model.ParseTime(rec.msg.ExpiresAt); err == nil {
-				updateRecWake(exp)
-			}
+	// L5: si es copia, vigilar la reserva del dueño aunque no quede ningún otro nodo.
+	if rec.msg.Owner != e.self {
+		if e.shuttingDown || !v.enabled || rec.failoverActive {
+			return wake, false
 		}
+		at, ok := e.failoverAtLocked(rec, v.snap)
+		if !ok {
+			return wake, false
+		}
+		if now.Before(at) {
+			return earliest(wake, at), false
+		}
+		rec.failoverActive = true
+		return wake, true
+	}
 
-		// L9: reintentos de msg_done (o msg_put con estado final si el peer no tiene copia).
-		if len(rec.donePending) > 0 && len(peers) > 0 {
-			for p, dl := range rec.donePending {
-				if !now.Before(dl) {
-					delete(rec.donePending, p)
-				}
-			}
-		}
-		if rec.hasPendingDone(now) && len(peers) > 0 {
-			var targetPeers []string
-			hasInFlight := false
-			for p, dl := range rec.donePending {
-				if !now.Before(dl) {
-					continue
-				}
-				if e.isPeerDoneInFlightLocked(p, rec.msg.ID) {
-					hasInFlight = true
-					continue
-				}
-				targetPeers = append(targetPeers, p)
-			}
-			if len(targetPeers) > 0 {
-				if rec.nextDoneAt.IsZero() || !now.Before(rec.nextDoneAt) {
-					dels := make([]model.Delivery, len(rec.msg.Deliveries))
-					for i, d := range rec.msg.Deliveries {
-						dels[i] = d.Clone()
-					}
-					doneTargets = append(doneTargets, struct {
-						req   MsgDoneRequest
-						msg   model.Message
-						peers []string
-					}{
-						req:   MsgDoneRequest{ID: rec.msg.ID, Turn: rec.msg.Turn, Deliveries: dels},
-						msg:   rec.msg.Clone(),
-						peers: targetPeers,
-					})
-					rec.nextDoneAt = now.Add(e.cfg.DoneRetryInterval)
-				}
-				updateRecWake(rec.nextDoneAt)
-			} else if hasInFlight {
-				// No girar: se despertará cuando termine la petición en curso.
-			}
-		}
+	if e.shuttingDown {
+		return wake, false
+	}
+	if rec.handoffActive {
+		return wake, false
+	}
 
-		// Terminado: notificar waiters, mantener reserva mientras falten msg_done (L9) y resumir (M14).
-		if rec.msg.Status() != model.MessagePending {
-			e.notifyWaitersLocked(rec)
-			if rec.msg.Owner == e.self && len(peers) > 0 && rec.hasPendingDone(now) {
-				if !now.Before(rec.nextLeaseAt) {
-					leaseItems = append(leaseItems, MsgLeaseItem{ID: rec.msg.ID, Turn: rec.msg.Turn})
-					rec.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-				}
-				updateRecWake(rec.nextLeaseAt)
-			}
-			// M14: liberar contenido solo cuando no falten waiters, ejecuciones, msg_done ni disco.
-			if len(rec.waiters) == 0 && !rec.hasAnyInFlight() && !rec.hasAnyExecuting() && !rec.hasPendingDone(now) {
-				if e.isPersisted(rec.msg.ID) {
-					e.summarizeAndDeactivateLocked(rec, now)
-					continue
-				}
-				updateRecWake(now.Add(persistCheckInterval))
-			}
-			e.setWakeLocked(rec, recWake)
-			continue
-		}
-
-		// L5: si es copia, comprobar si el dueño perdió la reserva.
-		if rec.msg.Owner != e.self {
-			e.notifyWaitersLocked(rec)
-			if !shuttingDown && enabled && len(peers) > 0 && !rec.failoverActive {
-				if e.isLeaseExpiredLocked(rec, snap, now) {
-					rec.failoverActive = true
-					failoverIDs = append(failoverIDs, rec.msg.ID)
-				} else {
-					order := snap.EnabledNodesCircular(rec.msg.Owner)
-					for i, nv := range order {
-						if nv.Record.ID == e.self {
-							updateRecWake(rec.lastLeaseAt.Add(time.Duration(i+1) * e.cfg.FailoverStep))
-							break
-						}
-					}
-				}
-			}
-			e.setWakeLocked(rec, recWake)
-			continue
-		}
-
-		// Dueño pendiente:
-		// L2: enviar msg_put a TODOS los nodos habilitados que aún no confirmaron,
-		// aunque otro nodo ya haya confirmado.
-		if len(peers) > 0 && !shuttingDown {
-			var missing []string
-			hasCopyInFlight := false
-			for _, p := range peers {
-				if rec.copyPeers[p] {
-					continue
-				}
-				if e.isPeerCopyInFlightLocked(p, rec.msg.ID) {
-					hasCopyInFlight = true
-					continue
-				}
-				missing = append(missing, p)
-			}
-			if len(missing) > 0 {
-				if rec.nextCopyAt.IsZero() || !now.Before(rec.nextCopyAt) {
-					copyTargets = append(copyTargets, struct {
-						msg   model.Message
-						peers []string
-					}{msg: rec.msg.Clone(), peers: missing})
-					rec.nextCopyAt = now.Add(e.cfg.CopyRetryInterval)
-				}
-				updateRecWake(rec.nextCopyAt)
-			} else if hasCopyInFlight {
-				// Esperar a que terminen las copias en curso sin girar.
-			}
-		}
-
-		// L4: renovar reserva siempre mientras sea dueño pendiente (también durante cesión en curso, L6).
-		if len(peers) > 0 {
-			if !now.Before(rec.nextLeaseAt) {
-				leaseItems = append(leaseItems, MsgLeaseItem{ID: rec.msg.ID, Turn: rec.msg.Turn})
-				rec.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-			}
-			updateRecWake(rec.nextLeaseAt)
-		}
-
-		// L6: cesión pendiente o en curso solo salta el despacho de envíos nuevos.
-		if rec.handoffQueued && !rec.handoffActive && !shuttingDown {
+	// N16: un nodo deshabilitado cede sus pendientes; si no hay a quién o ninguno
+	// acepta, los termina él. N15: el retirado los termina él directamente.
+	if !v.enabled && !rec.disabledFallback {
+		if len(v.peers) == 0 || v.retired {
+			rec.disabledFallback = true
+		} else {
 			if !rec.hasAnyInFlight() {
-				rec.handoffQueued = false
-				rec.handoffActive = true
-				m := rec.msg.Clone()
-				m.Turn++
-				handoffMsgs = append(handoffMsgs, m)
+				e.launchHandoffLocked(rec, v, true)
 			}
-			e.setWakeLocked(rec, recWake)
+			return wake, false
+		}
+	}
+
+	wake = earliest(wake, e.planCopiesLocked(rec, v))
+
+	// L6: la cesión espera a que no haya envíos en curso y frena los nuevos.
+	if rec.handoffQueued {
+		if !rec.hasAnyInFlight() {
+			rec.handoffQueued = false
+			e.launchHandoffLocked(rec, v, false)
+		}
+		return wake, false
+	}
+
+	return earliest(wake, e.planSendsLocked(rec, v)), false
+}
+
+// tryReleaseLocked libera el contenido de un mensaje terminado cuando ya no falta
+// nada por hacer con él (M14). Devuelve cuándo volver a comprobar el disco.
+func (e *Engine) tryReleaseLocked(rec *msgRecord, now time.Time) time.Time {
+	if len(rec.waiters) > 0 || rec.hasAnyInFlight() || rec.hasAnyExecuting() || rec.hasPendingDone(now) {
+		return time.Time{}
+	}
+	if !e.isPersisted(rec.msg.ID) {
+		return now.Add(persistCheckInterval)
+	}
+	e.summarizeAndDeactivateLocked(rec, now)
+	return time.Time{}
+}
+
+// planDoneLocked reintenta los avisos de resultado que faltan por confirmar (L9).
+func (e *Engine) planDoneLocked(rec *msgRecord, v stepView) (wake time.Time) {
+	for p, deadline := range rec.donePending {
+		// Un nodo retirado o deshabilitado no va a confirmar: no puede retener el
+		// contenido en memoria (M14).
+		if !v.now.Before(deadline) || !slices.Contains(v.peers, p) {
+			delete(rec.donePending, p)
+		}
+	}
+	if len(rec.donePending) == 0 {
+		rec.nextDoneAt = time.Time{}
+		return time.Time{}
+	}
+	if !rec.nextDoneAt.IsZero() && v.now.Before(rec.nextDoneAt) {
+		return rec.nextDoneAt
+	}
+	for p := range rec.donePending {
+		e.enqueuePeerTaskLocked(p, peerTask{kind: peerTaskDone, rec: rec})
+	}
+	rec.nextDoneAt = v.now.Add(e.cfg.DoneRetryInterval)
+	return rec.nextDoneAt
+}
+
+// planCopiesLocked manda la copia a los nodos habilitados que no la confirmaron (L2).
+func (e *Engine) planCopiesLocked(rec *msgRecord, v stepView) (wake time.Time) {
+	missing := false
+	due := rec.nextCopyAt.IsZero() || !v.now.Before(rec.nextCopyAt)
+	for _, p := range v.peers {
+		if rec.copyPeers[p] {
 			continue
 		}
-		if rec.handoffActive {
-			e.setWakeLocked(rec, recWake)
+		missing = true
+		if due {
+			e.enqueuePeerTaskLocked(p, peerTask{kind: peerTaskCopy, rec: rec})
+		}
+	}
+	if !missing {
+		return time.Time{}
+	}
+	if due {
+		rec.nextCopyAt = v.now.Add(e.cfg.CopyRetryInterval)
+	}
+	return rec.nextCopyAt
+}
+
+// planSendsLocked despacha las entregas a las que les toca (E1, E3, E7).
+func (e *Engine) planSendsLocked(rec *msgRecord, v stepView) (wake time.Time) {
+	changed := false
+	for i := range rec.msg.Deliveries {
+		d := &rec.msg.Deliveries[i]
+		if d.Status != model.DeliveryPending || rec.inFlight[d.DestinationID] {
 			continue
 		}
-
-		if shuttingDown {
-			e.setWakeLocked(rec, recWake)
+		if dv, ok := v.snap.DestinationByID(d.DestinationID); !ok || !dv.Data.Enabled {
+			failMissingDestination(d, v.now)
+			changed = true
 			continue
 		}
-
-		// E1 / E7: despachar entregas pendientes listas.
-		prevOwned := rec.isOwnedPending(e.self)
-		changed := false
-		for i := range rec.msg.Deliveries {
-			d := &rec.msg.Deliveries[i]
-			if d.Status != model.DeliveryPending || rec.inFlight[d.DestinationID] {
-				continue
-			}
-			dv, ok := snap.DestinationByID(d.DestinationID)
-			if !ok || !dv.Data.Enabled {
-				// E7: destino borrado o deshabilitado -> fallido.
-				reason := "destino eliminado o deshabilitado"
-				d.Status = model.DeliveryFailed
-				d.LastError = &reason
-				d.UpdatedAt = nowStr
-				changed = true
-				continue
-			}
-			nextAt, err := model.ParseTime(d.NextAt)
-			if err != nil {
-				nextAt = now
-			}
-			if now.Before(nextAt) {
-				updateRecWake(nextAt)
-				continue
-			}
-			rec.inFlight[d.DestinationID] = true
-			jobs = append(jobs, sendJob{
-				msgID:  rec.msg.ID,
-				destID: d.DestinationID,
-				turn:   rec.msg.Turn,
-			})
+		if nextAt, err := model.ParseTime(d.NextAt); err == nil && v.now.Before(nextAt) {
+			wake = earliest(wake, nextAt)
+			continue
 		}
-		if changed {
-			e.updateCountersDeltaLocked(rec, prevOwned, false)
-			e.persistRecordLocked(rec)
-			e.notifyWaitersLocked(rec)
-			if len(peers) > 0 {
-				e.markDonePendingLocked(rec, peers, now)
-			}
-			if rec.msg.Status() != model.MessagePending {
-				if len(rec.waiters) == 0 && !rec.hasAnyInFlight() && !rec.hasAnyExecuting() && !rec.hasPendingDone(now) {
-					if e.isPersisted(rec.msg.ID) {
-						e.summarizeAndDeactivateLocked(rec, now)
-						continue
-					}
-					updateRecWake(now.Add(persistCheckInterval))
-				}
-			}
+		e.dispatchJobLocked(sendJob{rec: rec, msgID: rec.msg.ID, destID: d.DestinationID, turn: rec.msg.Turn})
+	}
+	if changed {
+		e.localStatesChangedLocked(rec, v.peers, v.now)
+	}
+	return wake
+}
+
+// failMissingDestination aplica E7.
+func failMissingDestination(d *model.Delivery, now time.Time) {
+	reason := "destino eliminado o deshabilitado"
+	d.Status = model.DeliveryFailed
+	d.LastError = &reason
+	d.UpdatedAt = model.FormatTime(now)
+}
+
+// localStatesChangedLocked guarda y comunica un cambio de estados decidido por este
+// nodo. Solo el dueño informa a los demás (L9).
+func (e *Engine) localStatesChangedLocked(rec *msgRecord, peers []string, now time.Time) {
+	e.syncCountersLocked(rec)
+	e.persistRecordLocked(rec)
+	if rec.msg.Owner == e.self {
+		e.markDonePendingLocked(rec, peers, now)
+	}
+	e.notifyWaitersLocked(rec)
+	e.markDirtyLocked(rec)
+	e.signalLoop()
+}
+
+// planLeasesLocked aplica L4: un solo reloj por nodo de destino y siempre la lista
+// completa. Si vence con una petición en curso, la siguiente sale al terminar esta.
+func (e *Engine) planLeasesLocked(v stepView) (wake time.Time) {
+	if len(v.peers) == 0 || !e.hasLeaseableLocked(v.enabled, v.now) {
+		for _, p := range e.peerPools {
+			p.nextLeaseAt = time.Time{}
+			p.leaseDue = false
 		}
-		e.setWakeLocked(rec, recWake)
+		return time.Time{}
 	}
-
-	var nextWake time.Time
-	if len(e.wakeQ) > 0 {
-		nextWake = e.wakeQ[0].nextWake
-	}
-	if len(e.purgeQ) > 0 {
-		if nextWake.IsZero() || e.purgeQ[0].purgeAt.Before(nextWake) {
-			nextWake = e.purgeQ[0].purgeAt
+	var targets []leaseTarget
+	for _, peer := range v.peers {
+		p := e.getOrCreatePeerPoolLocked(peer)
+		if p.nextLeaseAt.IsZero() {
+			p.nextLeaseAt = v.now.Add(e.cfg.LeaseInterval)
 		}
+		if !v.now.Before(p.nextLeaseAt) {
+			p.leaseDue = true
+			p.nextLeaseAt = v.now.Add(e.cfg.LeaseInterval)
+		}
+		if p.leaseDue && !p.leaseActive {
+			if targets == nil {
+				targets = e.collectLeaseTargetsLocked(v.enabled, v.now)
+			}
+			p.leaseDue = false
+			p.leaseActive = true
+			e.launchLease(p, targets)
+		}
+		wake = earliest(wake, p.nextLeaseAt)
 	}
-	e.mu.Unlock()
-
-	for _, job := range jobs {
-		e.dispatchJob(job)
-	}
-	for _, ct := range copyTargets {
-		e.launchCopy(ct.msg, ct.peers)
-	}
-	if len(leaseItems) > 0 && len(peers) > 0 {
-		e.launchLease(leaseItems, peers)
-	}
-	for _, dt := range doneTargets {
-		e.launchDone(dt.req, dt.msg, dt.peers)
-	}
-	if len(failoverIDs) > 0 && len(peers) > 0 {
-		e.launchFailoverBatch(failoverIDs, peers)
-	}
-	for _, m := range handoffMsgs {
-		e.launchHandoff(m, circular)
-	}
-
-	return nextWake
+	return wake
 }
 
 // summarizeAndDeactivateLocked aplica M14: libera el contenido de un mensaje
@@ -1788,12 +2063,15 @@ func (e *Engine) summarizeAndDeactivateLocked(rec *msgRecord, now time.Time) {
 	rec.inFlight = nil
 	rec.executing = nil
 	rec.donePending = nil
+	rec.disabledFallback = false
+	rec.handoffQueued = false
+	e.syncCountersLocked(rec)
 	e.removeFromActiveLocked(rec)
 	e.schedulePurgeLocked(rec, now)
 }
 
 func (e *Engine) markDonePendingLocked(rec *msgRecord, peers []string, now time.Time) {
-	if rec.conflict {
+	if rec.conflict || rec.summary || len(peers) == 0 {
 		return
 	}
 	if rec.donePending == nil {
@@ -1806,16 +2084,8 @@ func (e *Engine) markDonePendingLocked(rec *msgRecord, peers []string, now time.
 	rec.nextDoneAt = time.Time{}
 }
 
-// dispatchJob encola el trabajo en el pool del destino SIN bloquear jamás el bucle (E1).
-func (e *Engine) dispatchJob(job sendJob) {
-	e.mu.Lock()
-	if e.shuttingDown || e.ctx.Err() != nil {
-		if rec, ok := e.msgs[job.msgID]; ok {
-			delete(rec.inFlight, job.destID)
-		}
-		e.mu.Unlock()
-		return
-	}
+// dispatchJobLocked encola el trabajo en el pool del destino SIN bloquear jamás el bucle (E1).
+func (e *Engine) dispatchJobLocked(job sendJob) {
 	pool, ok := e.pools[job.destID]
 	if !ok {
 		pool = &destPool{
@@ -1828,9 +2098,8 @@ func (e *Engine) dispatchJob(job sendJob) {
 			go e.destWorker(pool)
 		}
 	}
+	job.rec.inFlight[job.destID] = true
 	pool.queue = append(pool.queue, job)
-	e.mu.Unlock()
-
 	select {
 	case pool.notifyCh <- struct{}{}:
 	default:
@@ -1869,11 +2138,12 @@ func (e *Engine) destWorker(pool *destPool) {
 		snap := e.state.Snapshot()
 		enabled := e.isEnabled()
 		now := e.now().UTC()
-		nowStr := model.FormatTime(now)
 
 		e.mu.Lock()
-		rec, ok := e.msgs[job.msgID]
-		if !ok {
+		rec := job.rec
+		// M5: ignorar trabajos pertenecientes a un mensaje ya archivado/reemplazado.
+		if e.msgs[job.msgID] != rec {
+			delete(rec.inFlight, job.destID)
 			e.mu.Unlock()
 			continue
 		}
@@ -1882,7 +2152,9 @@ func (e *Engine) destWorker(pool *destPool) {
 			e.markDirtyLocked(rec)
 		}
 
-		if e.shuttingDown || e.ctx.Err() != nil || !enabled || rec.conflict ||
+		// N16: si el nodo está deshabilitado pero no hubo par que aceptara (disabledFallback), sí lo envía.
+		allowSend := enabled || rec.disabledFallback
+		if e.shuttingDown || e.ctx.Err() != nil || !allowSend || rec.conflict || rec.summary ||
 			rec.msg.Owner != e.self || rec.msg.Turn != job.turn ||
 			rec.handoffQueued || rec.handoffActive ||
 			rec.msg.Status() != model.MessagePending {
@@ -1925,21 +2197,10 @@ func (e *Engine) destWorker(pool *destPool) {
 		// E7 / credenciales actuales: consultar siempre el snapshot más reciente.
 		dv, destOK := snap.DestinationByID(job.destID)
 		if !destOK || !dv.Data.Enabled {
-			prevOwned := rec.isOwnedPending(e.self)
-			reason := "destino eliminado o deshabilitado"
-			rec.msg.Deliveries[idx].Status = model.DeliveryFailed
-			rec.msg.Deliveries[idx].LastError = &reason
-			rec.msg.Deliveries[idx].UpdatedAt = nowStr
+			failMissingDestination(&rec.msg.Deliveries[idx], now)
 			delete(rec.inFlight, job.destID)
-			e.updateCountersDeltaLocked(rec, prevOwned, false)
-			e.persistRecordLocked(rec)
-			e.notifyWaitersLocked(rec)
-			if peers := e.enabledPeerIDs(); len(peers) > 0 {
-				e.markDonePendingLocked(rec, peers, now)
-			}
-			e.markDirtyLocked(rec)
+			e.localStatesChangedLocked(rec, e.enabledPeerIDs(), now)
 			e.mu.Unlock()
-			e.signalLoop()
 			continue
 		}
 
@@ -1972,19 +2233,42 @@ func (e *Engine) destWorker(pool *destPool) {
 		e.executingCount++
 		e.mu.Unlock()
 
-		attemptCtx, cancel := context.WithTimeout(e.ctx, e.cfg.AttemptTimeout)
+		attemptCtx, cancel := context.WithTimeout(e.sendCtx, e.cfg.AttemptTimeout)
 		err := e.sender.Send(attemptCtx, req)
 		cancel()
 		e.handleSendResult(job, req.Title, req.Message, err)
 	}
 }
 
+// handleSendResult anota el resultado de un intento y despierta al bucle.
 func (e *Engine) handleSendResult(job sendJob, title, message string, err error) {
 	now := e.now().UTC()
-	nowStr := model.FormatTime(now)
 	peers := e.enabledPeerIDs()
+	outcome, attempts := e.applySendResult(job, title, message, err, peers, now)
+	e.signalLoop()
+	attrs := []any{"message_id", job.msgID, "destination_id", job.destID, "attempts", attempts}
+	switch outcome {
+	case sendOK:
+		e.logger.Info("mensaje enviado", append(attrs, "status", "sent")...)
+	case sendPermanent:
+		e.logger.Warn("envío fallido definitivo", append(attrs, "status", "failed")...)
+	case sendTemporary:
+		e.logger.Info("envío con fallo temporal", append(attrs, "status", "pending")...)
+	}
+}
 
+type sendOutcome uint8
+
+const (
+	sendIgnored sendOutcome = iota
+	sendOK
+	sendPermanent
+	sendTemporary
+)
+
+func (e *Engine) applySendResult(job sendJob, title, message string, err error, peers []string, now time.Time) (sendOutcome, int) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.executingCount--
 	if e.executingCount == 0 {
 		select {
@@ -1992,97 +2276,79 @@ func (e *Engine) handleSendResult(job sendJob, title, message string, err error)
 		default:
 		}
 	}
-	rec, ok := e.msgs[job.msgID]
-	if !ok {
-		e.mu.Unlock()
-		return
-	}
+	rec := job.rec
 	delete(rec.executing, job.destID)
 	delete(rec.inFlight, job.destID)
 
-	idx := -1
-	for i := range rec.msg.Deliveries {
-		if rec.msg.Deliveries[i].DestinationID == job.destID {
-			idx = i
-			break
+	// M5: el resultado pertenece al registro que se envió, aunque su ID sea ya de otro
+	// mensaje. Un éxito tardío se anota en el archivado.
+	if rec.archivedID != "" {
+		if err != nil || !e.markSentLocked(rec, job, now) {
+			return sendIgnored, 0
 		}
+		if again, ok := e.msgs[rec.archivedID]; ok {
+			if e.markSentLocked(again, job, now) {
+				e.syncCountersLocked(again)
+				e.persistRecordLocked(again)
+				e.markDonePendingLocked(again, peers, now)
+				e.notifyWaitersLocked(again)
+				e.markDirtyLocked(again)
+			}
+		} else {
+			e.persistArchivedLocked(rec)
+		}
+		return sendIgnored, 0
 	}
-	if idx == -1 || rec.msg.Deliveries[idx].Status != model.DeliveryPending {
-		e.notifyWaitersLocked(rec)
-		e.markDirtyLocked(rec)
-		e.mu.Unlock()
-		e.signalLoop()
-		return
+	if e.msgs[job.msgID] != rec {
+		return sendIgnored, 0
+	}
+	e.markDirtyLocked(rec)
+	idx := slices.IndexFunc(rec.msg.Deliveries, func(d model.Delivery) bool { return d.DestinationID == job.destID })
+	if idx == -1 {
+		return sendIgnored, 0
 	}
 
 	if err == nil {
-		// Un éxito SIEMPRE se registra (L10: sent es final y gana siempre).
-		prevOwned := rec.isOwnedPending(e.self)
-		prevCopy := rec.isCopyPending(e.self)
-		d := &rec.msg.Deliveries[idx]
-		d.Attempts++
-		d.UpdatedAt = nowStr
-		if !slices.Contains(d.TriedBy, e.self) {
-			d.TriedBy = append(d.TriedBy, e.self)
+		// L10: un éxito se anota siempre, aunque mientras tanto caducara, se borrara el
+		// destino, cambiara el dueño o llegara un fallo.
+		if !e.markSentLocked(rec, job, now) {
+			return sendIgnored, 0
 		}
-		d.Status = model.DeliverySent
-		d.LastError = nil
-		if rec.msg.Turn == job.turn {
-			delete(rec.consecTemp, job.destID)
-			delete(rec.resumes, job.destID)
-		}
-		if len(peers) > 0 && !rec.conflict {
-			e.markDonePendingLocked(rec, peers, now)
-		}
-		e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
+		delete(rec.consecTemp, job.destID)
+		delete(rec.resumes, job.destID)
+		e.syncCountersLocked(rec)
 		e.persistRecordLocked(rec)
+		e.markDonePendingLocked(rec, peers, now)
 		e.notifyWaitersLocked(rec)
-		e.markDirtyLocked(rec)
-		e.logger.Info("mensaje enviado", "message_id", rec.msg.ID, "destination_id", job.destID, "attempts", d.Attempts, "status", "sent")
-		e.mu.Unlock()
-		e.signalLoop()
-		return
+		return sendOK, rec.msg.Deliveries[idx].Attempts
 	}
 
-	// Fallo en envío: si se canceló por apagado, no contar como intento fallido (L12).
-	if e.shuttingDown && e.ctx.Err() != nil {
-		e.markDirtyLocked(rec)
-		e.mu.Unlock()
-		return
+	d := &rec.msg.Deliveries[idx]
+	if d.Status != model.DeliveryPending {
+		return sendIgnored, 0
 	}
-
-	// L3: si se detectó conflicto mientras estaba ejecutándose, dejarlo fallido sin reintento ni msg_done.
+	// L3: con conflicto detectado durante el envío, queda fallido sin reintento.
 	if rec.conflict {
 		reason := conflictErrorText
-		d := &rec.msg.Deliveries[idx]
 		d.Status = model.DeliveryFailed
 		d.LastError = &reason
-		d.UpdatedAt = nowStr
+		d.UpdatedAt = model.FormatTime(now)
+		e.syncCountersLocked(rec)
 		e.persistRecordLocked(rec)
 		e.notifyWaitersLocked(rec)
-		e.markDirtyLocked(rec)
-		e.mu.Unlock()
-		e.signalLoop()
-		return
+		return sendIgnored, 0
+	}
+	// L12: un envío cortado por el apagado no cuenta como intento. Tampoco un fallo de
+	// un turno que ya no es el de este nodo.
+	if e.sendCtx.Err() != nil || rec.msg.Owner != e.self || rec.msg.Turn != job.turn {
+		return sendIgnored, 0
 	}
 
-	// Si este nodo ya no es dueño o el turno cambió, un fallo NO debe tocar intentos, next_at ni estado.
-	if rec.msg.Owner != e.self || rec.msg.Turn != job.turn {
-		e.markDirtyLocked(rec)
-		e.mu.Unlock()
-		e.signalLoop()
-		return
-	}
-
-	prevOwned := rec.isOwnedPending(e.self)
-	prevCopy := rec.isCopyPending(e.self)
-	d := &rec.msg.Deliveries[idx]
 	d.Attempts++
-	d.UpdatedAt = nowStr
+	d.UpdatedAt = model.FormatTime(now)
 	if !slices.Contains(d.TriedBy, e.self) {
 		d.TriedBy = append(d.TriedBy, e.self)
 	}
-
 	perm := false
 	var retryAfter time.Duration
 	errMsg := err.Error()
@@ -2096,46 +2362,58 @@ func (e *Engine) handleSendResult(job sendJob, title, message string, err error)
 	}
 	d.LastError = &errMsg
 
+	outcome := sendTemporary
 	if perm {
+		outcome = sendPermanent
 		d.Status = model.DeliveryFailed
 		delete(rec.consecTemp, job.destID)
 		delete(rec.resumes, job.destID)
-		if len(peers) > 0 {
-			e.markDonePendingLocked(rec, peers, now)
-		}
-		e.logger.Warn("envío fallido definitivo", "message_id", rec.msg.ID, "destination_id", job.destID, "attempts", d.Attempts, "status", "failed")
+		e.markDonePendingLocked(rec, peers, now)
 	} else {
-		wait := BackoffForAttempt(d.Attempts, retryAfter)
-		d.NextAt = model.FormatTime(now.Add(wait))
+		d.NextAt = model.FormatTime(now.Add(BackoffForAttempt(d.Attempts, retryAfter)))
 		if rec.consecTemp == nil {
 			rec.consecTemp = make(map[string]int)
 		}
 		rec.consecTemp[job.destID]++
 		// L6: tras 3 fallos temporales seguidos, ceder al siguiente nodo.
-		if rec.consecTemp[job.destID] >= e.cfg.HandoffThreshold && len(peers) > 0 && rec.msg.Owner == e.self {
+		if rec.consecTemp[job.destID] >= e.cfg.HandoffThreshold && len(peers) > 0 {
 			rec.handoffQueued = true
 			rec.consecTemp[job.destID] = 0
 		}
-		e.logger.Info("envío con fallo temporal", "message_id", rec.msg.ID, "destination_id", job.destID, "attempts", d.Attempts, "status", "pending")
 	}
-
-	e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
+	e.syncCountersLocked(rec)
 	e.persistRecordLocked(rec)
 	e.notifyWaitersLocked(rec)
-	e.markDirtyLocked(rec)
-	e.mu.Unlock()
-	e.signalLoop()
+	return outcome, d.Attempts
+}
+
+// markSentLocked anota un envío logrado (L10) y devuelve si cambió algo.
+func (e *Engine) markSentLocked(rec *msgRecord, job sendJob, now time.Time) bool {
+	for i := range rec.msg.Deliveries {
+		d := &rec.msg.Deliveries[i]
+		if d.DestinationID != job.destID || d.Status == model.DeliverySent {
+			continue
+		}
+		d.Status = model.DeliverySent
+		d.Attempts++
+		d.LastError = nil
+		d.UpdatedAt = model.FormatTime(now)
+		d.Turn = max(d.Turn, job.turn)
+		if !slices.Contains(d.TriedBy, e.self) {
+			d.TriedBy = append(d.TriedBy, e.self)
+		}
+		return true
+	}
+	return false
 }
 
 func (e *Engine) getOrCreatePeerPoolLocked(target string) *peerPool {
 	p, ok := e.peerPools[target]
 	if !ok {
 		p = &peerPool{
-			peerID:        target,
-			notifyCh:      make(chan struct{}, 1),
-			copyInFlight:  make(map[string]bool),
-			doneInFlight:  make(map[string]bool),
-			stateInFlight: make(map[string]bool),
+			peerID:   target,
+			notifyCh: make(chan struct{}, 1),
+			busy:     make(map[peerTask]bool),
 		}
 		e.peerPools[target] = p
 		for i := 0; i < maxPeerConcurrency; i++ {
@@ -2146,46 +2424,15 @@ func (e *Engine) getOrCreatePeerPoolLocked(target string) *peerPool {
 	return p
 }
 
-func (e *Engine) isPeerCopyInFlightLocked(peer, msgID string) bool {
-	p, ok := e.peerPools[peer]
-	return ok && p.copyInFlight[msgID]
-}
-
-func (e *Engine) isPeerDoneInFlightLocked(peer, msgID string) bool {
-	p, ok := e.peerPools[peer]
-	return ok && p.doneInFlight[msgID]
-}
-
-func (e *Engine) enqueuePeerTask(target string, task peerTask) {
-	e.mu.Lock()
-	if e.ctx.Err() != nil {
-		e.mu.Unlock()
+// enqueuePeerTaskLocked encola el trabajo salvo que ya haya uno igual en cola o en
+// curso para ese registro; al terminar, el registro se replanifica.
+func (e *Engine) enqueuePeerTaskLocked(target string, task peerTask) {
+	p := e.getOrCreatePeerPoolLocked(target)
+	if p.busy[task] {
 		return
 	}
-	p := e.getOrCreatePeerPoolLocked(target)
-	switch task.kind {
-	case peerTaskCopy:
-		if p.copyInFlight[task.msg.ID] {
-			e.mu.Unlock()
-			return
-		}
-		p.copyInFlight[task.msg.ID] = true
-	case peerTaskDone, peerTaskPutFinal:
-		if p.doneInFlight[task.doneReq.ID] {
-			e.mu.Unlock()
-			return
-		}
-		p.doneInFlight[task.doneReq.ID] = true
-	case peerTaskState:
-		if p.stateInFlight[task.stateID] {
-			e.mu.Unlock()
-			return
-		}
-		p.stateInFlight[task.stateID] = true
-	}
+	p.busy[task] = true
 	p.queue = append(p.queue, task)
-	e.mu.Unlock()
-
 	select {
 	case p.notifyCh <- struct{}{}:
 	default:
@@ -2222,241 +2469,218 @@ func (e *Engine) peerWorker(p *peerPool) {
 
 		switch task.kind {
 		case peerTaskCopy:
-			e.execCopy(p, task.msg)
+			e.execCopy(p.peerID, task.rec)
 		case peerTaskDone:
-			e.execDone(p, task.doneReq)
-		case peerTaskPutFinal:
-			e.execPutFinal(p, task.doneReq.ID, task.msg)
-		case peerTaskState:
-			e.execSingleState(p, task.stateID)
+			e.execDone(p.peerID, task.rec)
 		}
-	}
-}
 
-func (e *Engine) launchCopy(msg model.Message, peers []string) {
-	for _, peer := range peers {
-		e.enqueuePeerTask(peer, peerTask{kind: peerTaskCopy, msg: msg})
-	}
-}
-
-func (e *Engine) execCopy(p *peerPool, msg model.Message) {
-	target := p.peerID
-	defer func() {
 		e.mu.Lock()
-		delete(p.copyInFlight, msg.ID)
-		if rec, ok := e.msgs[msg.ID]; ok {
-			e.markDirtyLocked(rec)
-		}
+		delete(p.busy, task)
+		e.markDirtyLocked(task.rec)
 		e.mu.Unlock()
 		e.signalLoop()
-	}()
+	}
+}
 
-	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+// execCopy envía msg_put con el mensaje tal como está ahora (L2).
+func (e *Engine) execCopy(target string, rec *msgRecord) {
+	e.mu.Lock()
+	if !rec.inMsgs || !rec.isOwnedPending(e.self) || rec.copyPeers[target] {
+		e.mu.Unlock()
+		return
+	}
+	msg := rec.msg.Clone()
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(e.ctx, peerRequestTimeout)
 	resp, err := e.peers.SendMsgPut(ctx, target, MsgPutRequest{Message: msg})
 	cancel()
 
-	if err != nil {
-		if IsPeerError(err, PeerErrConflict) {
-			now := e.now().UTC()
+	switch {
+	case IsPeerError(err, PeerErrConflict):
+		e.conflictFrom(rec)
+	case IsPeerError(err, PeerErrStale):
+		// L2: quien recibió stale consulta msg_state a ese nodo antes de seguir.
+		if e.consultState(target, []string{msg.ID}) {
 			e.mu.Lock()
-			if rec, ok := e.msgs[msg.ID]; ok {
-				e.markConflictLocked(rec, now)
-			}
+			rec.nextCopyAt = time.Time{}
 			e.mu.Unlock()
-			return
 		}
-		if IsPeerError(err, PeerErrStale) {
-			// L2: quien recibió stale consulta msg_state a ese nodo antes de seguir.
-			e.enqueuePeerTask(target, peerTask{kind: peerTaskState, stateID: msg.ID})
-		}
-		return
-	}
-	if !resp.Stored {
-		return
-	}
-	e.mu.Lock()
-	if rec, ok := e.msgs[msg.ID]; ok && !rec.conflict {
-		if rec.copyPeers == nil {
-			rec.copyPeers = make(map[string]bool)
-		}
-		rec.copyPeers[target] = true
-		e.notifyWaitersLocked(rec)
-	}
-	e.mu.Unlock()
-}
-
-func (e *Engine) launchDone(req MsgDoneRequest, msg model.Message, peers []string) {
-	for _, peer := range peers {
+	case err == nil && resp.Stored:
 		e.mu.Lock()
-		rec, ok := e.msgs[req.ID]
-		hasCopy := ok && rec.copyPeers[peer]
-		e.mu.Unlock()
-
-		if hasCopy {
-			e.enqueuePeerTask(peer, peerTask{kind: peerTaskDone, doneReq: req})
-		} else {
-			// L9: a un nodo sin copia confirmada se le envía msg_put con el estado final/actual.
-			e.enqueuePeerTask(peer, peerTask{kind: peerTaskPutFinal, doneReq: req, msg: msg})
+		// L9 / M5: la confirmación solo vale para el registro exacto y el turno que se envió.
+		if rec.inMsgs && !rec.conflict && rec.msg.Owner == e.self && rec.msg.Turn == msg.Turn {
+			rec.confirmCopy(target)
+			e.notifyWaitersLocked(rec)
 		}
+		e.mu.Unlock()
 	}
 }
 
-func (e *Engine) execDone(p *peerPool, req MsgDoneRequest) {
-	target := p.peerID
-	defer func() {
-		e.mu.Lock()
-		delete(p.doneInFlight, req.ID)
-		if rec, ok := e.msgs[req.ID]; ok {
-			e.markDirtyLocked(rec)
-		}
+// execDone informa a target de los resultados actuales: con msg_done si tiene la
+// copia y con msg_put si no la tiene o si el ID solo no basta para reconocerlo (L9, M5).
+func (e *Engine) execDone(target string, rec *msgRecord) {
+	now := e.now().UTC()
+	e.mu.Lock()
+	if _, wanted := rec.donePending[target]; !wanted || !rec.inMsgs || rec.summary || rec.conflict {
 		e.mu.Unlock()
-		e.signalLoop()
-	}()
-
-	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
-	_, err := e.peers.SendMsgDone(ctx, target, req)
-	cancel()
-	if err != nil {
 		return
 	}
-	e.mu.Lock()
-	if rec, ok := e.msgs[req.ID]; ok {
+	sent := currentDeliveries(&rec.msg)
+	superseded := e.mayBeSuperseded(&rec.msg, now)
+	// Un msg_put presenta todos sus estados como del turno actual: solo vale si lo son.
+	whole := statesCurrent(&rec.msg)
+	asPut := whole && (superseded || !rec.copyPeers[target])
+	if countTerminal(sent) == 0 || (superseded && !whole) {
 		delete(rec.donePending, target)
-	}
-	e.mu.Unlock()
-}
-
-func (e *Engine) execPutFinal(p *peerPool, id string, msg model.Message) {
-	target := p.peerID
-	defer func() {
-		e.mu.Lock()
-		delete(p.doneInFlight, id)
-		if rec, ok := e.msgs[id]; ok {
-			e.markDirtyLocked(rec)
-		}
 		e.mu.Unlock()
-		e.signalLoop()
-	}()
+		return
+	}
+	msg := rec.msg.Clone()
+	e.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
-	resp, err := e.peers.SendMsgPut(ctx, target, MsgPutRequest{Message: msg})
-	cancel()
-	if err != nil {
-		if IsPeerError(err, PeerErrConflict) {
-			now := e.now().UTC()
-			e.mu.Lock()
-			if rec, ok := e.msgs[id]; ok {
-				e.markConflictLocked(rec, now)
-			}
-			e.mu.Unlock()
+	ctx, cancel := context.WithTimeout(e.ctx, peerRequestTimeout)
+	defer cancel()
+	stored := false
+	if asPut {
+		resp, err := e.peers.SendMsgPut(ctx, target, MsgPutRequest{Message: msg})
+		switch {
+		case IsPeerError(err, PeerErrConflict):
+			e.conflictFrom(rec)
 			return
+		case IsPeerError(err, PeerErrStale):
+			// El receptor anotó los estados finales aunque su turno gane (L10); falta
+			// saber los suyos.
+			e.consultState(target, []string{msg.ID})
+		case err != nil || !resp.Stored:
+			return
+		default:
+			stored = true
 		}
-		if IsPeerError(err, PeerErrStale) {
-			e.mu.Lock()
-			if rec, ok := e.msgs[id]; ok {
-				delete(rec.donePending, target)
-			}
-			e.mu.Unlock()
-			e.enqueuePeerTask(target, peerTask{kind: peerTaskState, stateID: id})
-		}
+	} else if _, err := e.peers.SendMsgDone(ctx, target, MsgDoneRequest{ID: msg.ID, Turn: msg.Turn, Deliveries: sent}); err != nil {
 		return
 	}
-	if !resp.Stored {
-		return
-	}
+
 	e.mu.Lock()
-	if rec, ok := e.msgs[id]; ok {
-		if rec.copyPeers == nil && !rec.summary {
-			rec.copyPeers = make(map[string]bool)
-		}
-		if rec.copyPeers != nil {
-			rec.copyPeers[target] = true
-		}
-		delete(rec.donePending, target)
+	defer e.mu.Unlock()
+	if !rec.inMsgs || rec.summary || rec.msg.Turn != msg.Turn {
+		return
 	}
-	e.mu.Unlock()
+	if stored && rec.msg.Owner == e.self {
+		rec.confirmCopy(target)
+	}
+	// L9: una confirmación solo vale para el turno y los estados que se enviaron.
+	if sameDeliveries(currentDeliveries(&rec.msg), sent) {
+		delete(rec.donePending, target)
+	} else {
+		rec.nextDoneAt = time.Time{}
+	}
 }
 
-func (e *Engine) execSingleState(p *peerPool, id string) {
-	target := p.peerID
-	defer func() {
-		e.mu.Lock()
-		delete(p.stateInFlight, id)
-		if rec, ok := e.msgs[id]; ok {
-			e.markDirtyLocked(rec)
-		}
-		e.mu.Unlock()
-		e.signalLoop()
-	}()
+// conflictFrom aplica L3 en quien recibe conflict.
+func (e *Engine) conflictFrom(rec *msgRecord) {
+	now := e.now().UTC()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if rec.inMsgs {
+		e.markConflictLocked(rec, now)
+	}
+}
 
+// consultState pregunta msg_state a un nodo y devuelve si aportó algo nuevo.
+func (e *Engine) consultState(target string, ids []string) bool {
 	ctx, cancel := context.WithTimeout(e.ctx, e.cfg.FailoverStateTimeout)
-	e.syncStatesFromPeers(ctx, []string{target}, []string{id})
-	cancel()
+	defer cancel()
+	return len(e.syncStatesFromPeers(ctx, []string{target}, ids)) > 0
 }
 
-func (e *Engine) launchLease(items []MsgLeaseItem, peers []string) {
-	for _, peer := range peers {
+// launchLease envía a un nodo la lista completa de mensajes que este sigue enviando (L4).
+func (e *Engine) launchLease(p *peerPool, targets []leaseTarget) {
+	items := make([]MsgLeaseItem, len(targets))
+	for i, t := range targets {
+		items[i] = t.item
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		ctx, cancel := context.WithTimeout(e.ctx, peerRequestTimeout)
+		resp, err := e.peers.SendMsgLease(ctx, p.peerID, MsgLeaseRequest{Items: items})
+		cancel()
+
 		e.mu.Lock()
-		p := e.getOrCreatePeerPoolLocked(peer)
-		if p.leaseActive {
-			e.mu.Unlock()
+		p.leaseActive = false
+		var ask []string
+		if err == nil {
+			ask = e.applyLeaseResponseLocked(p.peerID, targets, resp)
+		}
+		e.mu.Unlock()
+		e.signalLoop()
+		if len(ask) > 0 {
+			// L4: lo cedido puede haber terminado ya en el otro nodo.
+			e.consultState(p.peerID, ask)
+			e.signalLoop()
+		}
+	}()
+}
+
+// applyLeaseResponseLocked vuelve a copiar lo que el nodo no conoce y cede lo que tiene
+// con un turno mayor. Devuelve los ID cuyo estado hay que consultar.
+func (e *Engine) applyLeaseResponseLocked(peer string, targets []leaseTarget, resp MsgLeaseResponse) (ask []string) {
+	now := e.now().UTC()
+	byID := make(map[string]leaseTarget, len(targets))
+	for _, t := range targets {
+		byID[t.item.ID] = t
+	}
+	recopy := func(rec *msgRecord) {
+		delete(rec.copyPeers, peer)
+		rec.nextCopyAt = time.Time{}
+		e.markDirtyLocked(rec)
+	}
+	for _, id := range resp.Unknown {
+		t, ok := byID[id]
+		if ok && e.msgs[id] == t.rec && !t.rec.summary && t.rec.msg.Owner == e.self && t.rec.msg.Turn == t.item.Turn {
+			recopy(t.rec)
+		}
+	}
+	for _, st := range resp.Stale {
+		t, ok := byID[st.ID]
+		if !ok || e.msgs[st.ID] != t.rec || t.rec.conflict {
 			continue
 		}
-		p.leaseActive = true
-		e.mu.Unlock()
-
-		e.wg.Add(1)
-		go func(target string, pool *peerPool) {
-			defer e.wg.Done()
-			defer func() {
-				e.mu.Lock()
-				pool.leaseActive = false
-				e.mu.Unlock()
-			}()
-			ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
-			defer cancel()
-			resp, err := e.peers.SendMsgLease(ctx, target, MsgLeaseRequest{Items: items})
-			if err != nil {
-				return
+		rec := t.rec
+		if e.mayBeSuperseded(&rec.msg, now) {
+			// M5: puede hablar de otro mensaje con el mismo ID; el msg_put lo aclara.
+			recopy(rec)
+			continue
+		}
+		ask = append(ask, st.ID)
+		// Un turno mayor propio que este nodo no recuerda se resuelve al leer el estado.
+		if st.Owner != e.self && incomingOwnershipWins(st.Turn, st.Owner, rec.msg.Turn, rec.msg.Owner) {
+			e.setOwnerLocked(rec, st.Owner, st.Turn, now)
+			if st.Owner == peer {
+				rec.confirmCopy(peer)
 			}
-			now := e.now().UTC()
-			e.mu.Lock()
-			for _, id := range resp.Unknown {
-				if rec, ok := e.msgs[id]; ok {
-					delete(rec.copyPeers, target)
-					rec.nextCopyAt = time.Time{}
-					e.markDirtyLocked(rec)
-				}
-			}
-			for _, st := range resp.Stale {
-				if rec, ok := e.msgs[st.ID]; ok && !rec.conflict {
-					if incomingOwnershipWins(st.Turn, st.Owner, rec.msg.Turn, rec.msg.Owner) {
-						prevOwned := rec.isOwnedPending(e.self)
-						prevCopy := rec.isCopyPending(e.self)
-						rec.msg.Turn = st.Turn
-						rec.msg.Owner = st.Owner
-						rec.lastLeaseAt = now
-						e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
-						e.persistRecordLocked(rec)
-						e.markDirtyLocked(rec)
-					}
-				}
-			}
-			e.mu.Unlock()
-			e.signalLoop()
-		}(peer, p)
+			e.persistRecordLocked(rec)
+			e.markDirtyLocked(rec)
+		}
 	}
+	return ask
 }
 
-// launchFailoverBatch agrupa todos los IDs de copia vencidos en una sola consulta
-// msg_state por par (L5).
-func (e *Engine) launchFailoverBatch(ids []string, peers []string) {
+// launchFailoverBatch consulta de una vez msg_state por todas las copias cuya reserva
+// venció y releva las que siguen sin dueño vivo (L5). Si no queda ningún otro nodo
+// habilitado al que preguntar, releva igual.
+func (e *Engine) launchFailoverBatch(recs []*msgRecord, peers []string) {
+	ids := make([]string, len(recs))
+	for i, rec := range recs {
+		ids[i] = rec.msg.ID
+	}
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		if len(peers) > 0 {
-			stateCtx, cancel := context.WithTimeout(e.ctx, e.cfg.FailoverStateTimeout)
-			e.syncStatesFromPeers(stateCtx, peers, ids)
+			ctx, cancel := context.WithTimeout(e.ctx, e.cfg.FailoverStateTimeout)
+			e.syncStatesFromPeers(ctx, peers, ids)
 			cancel()
 		}
 		now := e.now().UTC()
@@ -2464,29 +2688,11 @@ func (e *Engine) launchFailoverBatch(ids []string, peers []string) {
 		enabled := e.isEnabled()
 
 		e.mu.Lock()
-		shuttingDown := e.shuttingDown
-		for _, id := range ids {
-			rec, ok := e.msgs[id]
-			if !ok {
-				continue
-			}
+		for _, rec := range recs {
 			rec.failoverActive = false
-			if shuttingDown || !enabled || rec.conflict || rec.msg.Status() != model.MessagePending ||
-				rec.msg.Owner == e.self || !e.isLeaseExpiredLocked(rec, snap, now) {
-				e.markDirtyLocked(rec)
-				continue
+			if rec.inMsgs && !e.shuttingDown && enabled && rec.isCopyPending(e.self) && e.isLeaseExpiredLocked(rec, snap, now) {
+				e.takeOwnershipLocked(rec, now)
 			}
-			prevCopy := rec.isCopyPending(e.self)
-			rec.msg.Owner = e.self
-			rec.msg.Turn++
-			// M8 / L5: no dar copyConfirmed al relevar; se copiará a los vivos.
-			rec.copyPeers = make(map[string]bool)
-			rec.nextCopyAt = time.Time{}
-			rec.lastLeaseAt = now
-			rec.nextLeaseAt = now.Add(e.cfg.LeaseInterval)
-			e.applyTakeoverNextAtLocked(rec, now)
-			e.updateCountersDeltaLocked(rec, false, prevCopy)
-			e.persistRecordLocked(rec)
 			e.markDirtyLocked(rec)
 		}
 		e.mu.Unlock()
@@ -2494,49 +2700,132 @@ func (e *Engine) launchFailoverBatch(ids []string, peers []string) {
 	}()
 }
 
-func (e *Engine) launchHandoff(m model.Message, peers []string) {
+// handoffMessage prepara el mensaje que se ofrece en una cesión (L6): turno + 1 y el
+// estado de cada destino.
+func handoffMessage(rec *msgRecord) model.Message {
+	m := rec.msg.Clone()
+	m.Turn++
+	stampDeliveryTurns(&m)
+	return m
+}
+
+// deadPeers recuerda durante unos segundos qué nodos no contestaron, para que ceder
+// miles de mensajes no espere miles de veces al mismo nodo caído.
+type deadPeers struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+func (d *deadPeers) isDead(peer string, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return now.Before(d.until[peer])
+}
+
+func (d *deadPeers) mark(peer string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.until == nil {
+		d.until = make(map[string]time.Time)
+	}
+	d.until[peer] = now.Add(deadPeerMemory)
+}
+
+func (e *Engine) launchHandoffLocked(rec *msgRecord, v stepView, forDisabled bool) {
+	rec.handoffActive = true
+	t := handoffTarget{rec: rec, msg: handoffMessage(rec), forDisabled: forDisabled}
+	peers := e.circularPeers(v.snap, v.peers)
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
-		acceptedBy := ""
-		stalePeer := ""
-		for _, peer := range peers {
-			candidate := m.Clone()
-			candidate.Owner = peer
-			ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
-			resp, err := e.peers.SendMsgPut(ctx, peer, MsgPutRequest{Message: candidate})
-			cancel()
-			if err == nil && resp.Stored {
-				acceptedBy = peer
-				break
-			}
-			if IsPeerError(err, PeerErrStale) {
-				stalePeer = peer
-				break
-			}
+		select {
+		case e.handoffSem <- struct{}{}:
+			e.runHandoff(e.ctx, t, peers, &e.handoffDead, peerRequestTimeout)
+			<-e.handoffSem
+		case <-e.ctx.Done():
 		}
-		if stalePeer != "" {
-			e.enqueuePeerTask(stalePeer, peerTask{kind: peerTaskState, stateID: m.ID})
-		}
-		now := e.now().UTC()
 		e.mu.Lock()
-		rec, ok := e.msgs[m.ID]
-		if !ok {
-			e.mu.Unlock()
-			return
-		}
 		rec.handoffActive = false
-		if acceptedBy != "" && incomingOwnershipWins(m.Turn, acceptedBy, rec.msg.Turn, rec.msg.Owner) {
-			prevOwned := rec.isOwnedPending(e.self)
-			prevCopy := rec.isCopyPending(e.self)
-			rec.msg.Owner = acceptedBy
-			rec.msg.Turn = m.Turn
-			rec.lastLeaseAt = now
-			e.updateCountersDeltaLocked(rec, prevOwned, prevCopy)
-			e.persistRecordLocked(rec)
-		}
 		e.markDirtyLocked(rec)
 		e.mu.Unlock()
 		e.signalLoop()
 	}()
+}
+
+// runHandoff ofrece el mensaje a los nodos en orden hasta que uno lo acepte (L6, L12,
+// N16). Si ninguno lo acepta, este nodo sigue siendo el dueño.
+func (e *Engine) runHandoff(ctx context.Context, t handoffTarget, peers []string, dead *deadPeers, timeout time.Duration) {
+	acceptedBy := ""
+	for _, peer := range peers {
+		if ctx.Err() != nil {
+			break
+		}
+		if dead.isDead(peer, e.now()) {
+			continue
+		}
+		candidate := t.msg.Clone()
+		candidate.Owner = peer
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+		resp, err := e.peers.SendMsgPut(reqCtx, peer, MsgPutRequest{Message: candidate})
+		cancel()
+		if err == nil && resp.Stored {
+			acceptedBy = peer
+			break
+		}
+		if IsPeerError(err, PeerErrStale) {
+			// L2: otro nodo sabe más; si resulta que ya es de otro, no hay nada que ceder.
+			stateCtx, cancelState := context.WithTimeout(ctx, e.cfg.FailoverStateTimeout)
+			e.syncStatesFromPeers(stateCtx, []string{peer}, []string{candidate.ID})
+			cancelState()
+			if !e.stillOffered(t) {
+				break
+			}
+			continue
+		}
+		var pe *PeerError
+		if err != nil && !errors.As(err, &pe) {
+			dead.mark(peer, e.now())
+		}
+	}
+	e.finishHandoff(t, acceptedBy)
+}
+
+// stillOffered informa si el mensaje sigue siendo de este nodo y con el mismo turno.
+func (e *Engine) stillOffered(t handoffTarget) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return t.rec.inMsgs && t.rec.isOwnedPending(e.self) && t.rec.msg.Turn == t.msg.Turn-1
+}
+
+func (e *Engine) finishHandoff(t handoffTarget, acceptedBy string) {
+	now := e.now().UTC()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rec := t.rec
+	if !rec.inMsgs || rec.conflict {
+		return
+	}
+	if rec.msg.Owner == e.self && rec.msg.Turn >= t.msg.Turn {
+		if rec.msg.Turn == t.msg.Turn {
+			// L13: hubo un reintento manual durante la cesión. Quien la recibió pudo quedarse
+			// con este mismo turno y los estados viejos: el reintento necesita uno mayor.
+			e.setOwnerLocked(rec, e.self, t.msg.Turn+1, now)
+			e.persistRecordLocked(rec)
+		}
+		return
+	}
+	switch {
+	case acceptedBy != "" && incomingOwnershipWins(t.msg.Turn, acceptedBy, rec.msg.Turn, rec.msg.Owner):
+		learned := countTerminal(rec.msg.Deliveries) > countTerminal(t.msg.Deliveries)
+		e.setOwnerLocked(rec, acceptedBy, t.msg.Turn, now)
+		stampDeliveryTurns(&rec.msg)
+		rec.confirmCopy(acceptedBy)
+		if learned {
+			// Lo que terminó mientras se cedía no iba en el mensaje entregado (L9).
+			e.markDonePendingLocked(rec, []string{acceptedBy}, now)
+		}
+		e.persistRecordLocked(rec)
+	case t.forDisabled && acceptedBy == "" && rec.msg.Owner == e.self:
+		rec.disabledFallback = true
+	}
 }
