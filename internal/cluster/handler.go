@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dylanvillacorta/heraldmesh/internal/keyring"
@@ -280,6 +281,17 @@ func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope
 		rejectSync(w)
 		return
 	}
+	// N9: desde aquí hasta leer la clave que se entrega no puede retirarse ningún nodo.
+	c.inviteMu.Lock()
+	unlockInvites := sync.OnceFunc(c.inviteMu.Unlock)
+	defer unlockInvites()
+	c.mu.RLock()
+	_, live := c.inviteSecrets[env.KeyID]
+	c.mu.RUnlock()
+	if !live {
+		rejectSync(w)
+		return
+	}
 	inv, consumed, err := c.store.ConsumeInvite(secretHash, now)
 	if err != nil || !consumed {
 		c.mu.Lock()
@@ -333,6 +345,7 @@ func (c *Cluster) serveJoin(w http.ResponseWriter, r *http.Request, env Envelope
 		Key:       base64.StdEncoding.EncodeToString(curKey),
 		Records:   c.state.Snapshot().AllRecords(),
 	}
+	unlockInvites()
 	rawBody, err := json.Marshal(jResp)
 	if err != nil {
 		rejectSync(w)
