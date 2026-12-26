@@ -79,9 +79,9 @@
     --neutral-text: #c2d4d2;
     --neutral-border: #3a4e4c;
 
-    --danger: #c94444;
-    --danger-hover: #de5a5a;
-    --danger-text: #1c0505;
+    --danger: #a62323;
+    --danger-hover: #8a1b1b;
+    --danger-text: #ffffff;
 
     --focus: #6ad0cc;
   }
@@ -479,7 +479,7 @@ table.data-table {
 
 table.data-table th,
 table.data-table td {
-  padding: 0.65rem 0.75rem;
+  padding: 0.6rem 0.65rem;
   text-align: left;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
@@ -500,7 +500,8 @@ table.data-table tbody tr:last-child td {
 }
 
 table.data-table td.wrap-cell {
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 @media (max-width: 780px) {
@@ -530,13 +531,16 @@ table.data-table td.wrap-cell {
   }
 
   table.data-table td {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    justify-items: end;
     gap: 0.75rem;
     padding: 0.25rem 0;
     border-bottom: none;
     text-align: right;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
 
   table.data-table td::before {
@@ -549,6 +553,7 @@ table.data-table td.wrap-cell {
   }
 
   table.data-table td.actions-cell {
+    display: flex;
     justify-content: flex-start;
     flex-wrap: wrap;
     padding-top: 0.5rem;

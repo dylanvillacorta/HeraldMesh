@@ -26,6 +26,22 @@ export function isLocalOrPrivateHost(hostname) {
 }
 
 /**
+ * Normaliza un código inicial de 8 caracteres al formato XXXX-XXXX.
+ * @param {string} value
+ * @returns {string}
+ */
+export function normalizeSetupCode(value) {
+  const compact = String(value ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/-/g, '');
+  if (compact.length === 8) {
+    return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+  }
+  return String(value ?? '').trim().toUpperCase();
+}
+
+/**
  * @param {string} value
  * @returns {string | null}
  */
@@ -195,9 +211,10 @@ export function parseRecipientList(raw) {
  * @param {Record<string, any>} input.config
  * @param {Record<string, string>} input.secrets
  * @param {boolean} [isEdit]
+ * @param {{ hasExistingPassword?: boolean }} [options]
  * @returns {Record<string, string>}
  */
-export function validateDestination(input, isEdit = false) {
+export function validateDestination(input, isEdit = false, options = {}) {
   /** @type {Record<string, string>} */
   const errors = {};
   const name = String(input.name ?? '').trim();
@@ -234,7 +251,8 @@ export function validateDestination(input, isEdit = false) {
 
     const username = String(input.config?.username ?? '').trim();
     const password = String(input.secrets?.password ?? '');
-    if (security === 'none' && (username || password) && host && host.toLowerCase() !== 'localhost' && host !== '127.0.0.1') {
+    const hasPassword = Boolean(password) || (isEdit && Boolean(options.hasExistingPassword));
+    if (security === 'none' && (username || hasPassword) && host && host.toLowerCase() !== 'localhost' && host !== '127.0.0.1') {
       errors['config.security'] = 'No se permiten credenciales sin cifrado fuera de localhost. Usa TLS o STARTTLS.';
     }
 

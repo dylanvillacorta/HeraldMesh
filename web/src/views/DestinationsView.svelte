@@ -134,7 +134,8 @@
 
     const errors = validateDestination(
       { name: formName, type: formType, config, secrets },
-      Boolean(editing)
+      Boolean(editing),
+      { hasExistingPassword: Boolean(editing?.secrets?.password?.set) }
     );
     fieldErrors = errors;
     if (Object.keys(errors).length > 0) return;
@@ -296,7 +297,7 @@
         {@const result = testResults[dest.id]}
         <article class="panel panel-pad stack-sm">
           <div class="spread-row align-start">
-            <div class="stack-sm min-w-0">
+            <div class="stack-sm min-w-0 dest-info">
               <div class="cluster-row">
                 <h2 class="wrap-anywhere">{dest.name}</h2>
                 <StatusBadge label={DESTINATION_TYPES[dest.type] ?? dest.type} tone="neutral" />
@@ -309,7 +310,7 @@
                 {#if dest.type === 'telegram'}
                   Chat: <code class="mono">{dest.config?.chat_id}</code> · Token:
                   {#if dest.secrets?.bot_token?.set}
-                    puesto{#if dest.secrets.bot_token.hint} (termina en <code class="mono">{dest.secrets.bot_token.hint}</code>){/if}
+                    puesto{#if dest.secrets.bot_token.hint}{' '}(termina en <code class="mono">{dest.secrets.bot_token.hint}</code>){/if}
                   {:else}
                     sin configurar
                   {/if}
@@ -366,16 +367,7 @@
                 {#if result.ok}
                   Prueba enviada en {formatDuration(result.duration_ms)}.
                 {:else}
-                  <strong>Falló la prueba</strong>
-                  {#if result.kind === 'permanent'}
-                    (error definitivo)
-                  {:else if result.kind === 'temporary'}
-                    (error temporal)
-                  {/if}
-                  {#if result.duration_ms}
-                    · {formatDuration(result.duration_ms)}
-                  {/if}
-                  : {result.error || 'Sin detalle.'}
+                  <strong>Falló la prueba</strong>{#if result.kind === 'permanent'}{' '}(error definitivo){:else if result.kind === 'temporary'}{' '}(error temporal){/if}{#if result.duration_ms}{' · '}{formatDuration(result.duration_ms)}{/if}: {result.error || 'Sin detalle.'}
                 {/if}
               </div>
             </div>
@@ -407,9 +399,10 @@
           placeholder="Guardia principal"
           bind:value={formName}
           aria-invalid={Boolean(fieldErrors.name)}
+          aria-describedby={fieldErrors.name ? 'dest-name-err' : undefined}
         />
         {#if fieldErrors.name}
-          <p class="field-error" role="alert">{fieldErrors.name}</p>
+          <p id="dest-name-err" class="field-error" role="alert">{fieldErrors.name}</p>
         {/if}
       </div>
 
@@ -435,8 +428,9 @@
           placeholder="-1001234567890 o @canal"
           bind:value={tgChatId}
           aria-invalid={Boolean(fieldErrors['config.chat_id'])}
+          aria-describedby="tg-chat-id-help"
         />
-        <p class={fieldErrors['config.chat_id'] ? 'field-error' : 'field-hint'}>
+        <p id="tg-chat-id-help" class={fieldErrors['config.chat_id'] ? 'field-error' : 'field-hint'}>
           {fieldErrors['config.chat_id'] || 'Admite número de chat, @canal o <chat>:<tema>.'}
         </p>
       </div>
@@ -451,12 +445,13 @@
           placeholder={editing?.secrets?.bot_token?.set ? 'Puesto — déjalo vacío para conservarlo' : '123456:ABC-DEF…'}
           bind:value={tgBotToken}
           aria-invalid={Boolean(fieldErrors['secrets.bot_token'])}
+          aria-describedby="tg-bot-token-help"
         />
-        <p class={fieldErrors['secrets.bot_token'] ? 'field-error' : 'field-hint'}>
+        <p id="tg-bot-token-help" class={fieldErrors['secrets.bot_token'] ? 'field-error' : 'field-hint'}>
           {#if fieldErrors['secrets.bot_token']}
             {fieldErrors['secrets.bot_token']}
           {:else if editing?.secrets?.bot_token?.set}
-            Secreto puesto{#if editing.secrets.bot_token.hint} (termina en <code class="mono">{editing.secrets.bot_token.hint}</code>){/if}. Déjalo vacío para mantener el actual.
+            Secreto puesto{#if editing.secrets.bot_token.hint}{' '}(termina en <code class="mono">{editing.secrets.bot_token.hint}</code>){/if}. Déjalo vacío para mantener el actual.
           {:else}
             El token que entrega @BotFather. Nunca se volverá a mostrar completo.
           {/if}
@@ -472,9 +467,10 @@
             placeholder="smtp.ejemplo.com"
             bind:value={emHost}
             aria-invalid={Boolean(fieldErrors['config.host'])}
+            aria-describedby={fieldErrors['config.host'] ? 'em-host-err' : undefined}
           />
           {#if fieldErrors['config.host']}
-            <p class="field-error" role="alert">{fieldErrors['config.host']}</p>
+            <p id="em-host-err" class="field-error" role="alert">{fieldErrors['config.host']}</p>
           {/if}
         </div>
 
@@ -487,9 +483,10 @@
             max="65535"
             bind:value={emPort}
             aria-invalid={Boolean(fieldErrors['config.port'])}
+            aria-describedby={fieldErrors['config.port'] ? 'em-port-err' : undefined}
           />
           {#if fieldErrors['config.port']}
-            <p class="field-error" role="alert">{fieldErrors['config.port']}</p>
+            <p id="em-port-err" class="field-error" role="alert">{fieldErrors['config.port']}</p>
           {/if}
         </div>
       </div>
@@ -501,13 +498,14 @@
             id="em-security"
             bind:value={emSecurity}
             aria-invalid={Boolean(fieldErrors['config.security'])}
+            aria-describedby={fieldErrors['config.security'] ? 'em-security-err' : undefined}
           >
             <option value="tls">TLS directo (465)</option>
             <option value="starttls">STARTTLS obligatorio (587)</option>
             <option value="none">Sin cifrado (solo local)</option>
           </select>
           {#if fieldErrors['config.security']}
-            <p class="field-error" role="alert">{fieldErrors['config.security']}</p>
+            <p id="em-security-err" class="field-error" role="alert">{fieldErrors['config.security']}</p>
           {/if}
         </div>
 
@@ -540,9 +538,10 @@
             placeholder="alertas@tudominio.com"
             bind:value={emFrom}
             aria-invalid={Boolean(fieldErrors['config.from'])}
+            aria-describedby={fieldErrors['config.from'] ? 'em-from-err' : undefined}
           />
           {#if fieldErrors['config.from']}
-            <p class="field-error" role="alert">{fieldErrors['config.from']}</p>
+            <p id="em-from-err" class="field-error" role="alert">{fieldErrors['config.from']}</p>
           {/if}
         </div>
 
@@ -560,8 +559,9 @@
           placeholder="equipo@tudominio.com, guardia@tudominio.com"
           bind:value={emTo}
           aria-invalid={Boolean(fieldErrors['config.to'])}
+          aria-describedby="em-to-help"
         ></textarea>
-        <p class={fieldErrors['config.to'] ? 'field-error' : 'field-hint'}>
+        <p id="em-to-help" class={fieldErrors['config.to'] ? 'field-error' : 'field-hint'}>
           {fieldErrors['config.to'] || 'De 1 a 20 direcciones separadas por comas o saltos de línea.'}
         </p>
       </div>
@@ -592,5 +592,9 @@
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
+  }
+
+  .dest-info {
+    flex: 1 1 320px;
   }
 </style>

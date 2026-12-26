@@ -3,6 +3,7 @@
   import CopyField from '../components/CopyField.svelte';
   import { ApiError } from '../lib/api.js';
   import {
+    normalizeSetupCode,
     validateInviteCode,
     validateNodeId,
     validateNodeUrl,
@@ -71,10 +72,11 @@
 
     busy = true;
     try {
+      const normalizedCode = normalizeSetupCode(code);
       const payload =
         mode === 'create'
           ? {
-              code: code.trim().toUpperCase(),
+              code: normalizedCode,
               mode: 'create',
               username: username.trim(),
               password,
@@ -82,7 +84,7 @@
               url: url.trim() ? url.trim() : null,
             }
           : {
-              code: code.trim().toUpperCase(),
+              code: normalizedCode,
               mode: 'join',
               invite: invite.trim(),
             };
@@ -192,11 +194,10 @@
         <pre class="code-block">docker compose logs heraldmesh</pre>
       </div>
 
-      <div class="mode-switch" role="tablist" aria-label="Modo de configuración">
+      <div class="mode-switch" role="group" aria-label="Modo de configuración">
         <button
           type="button"
-          role="tab"
-          aria-selected={mode === 'create'}
+          aria-pressed={mode === 'create'}
           class="btn"
           class:btn-primary={mode === 'create'}
           onclick={() => { mode = 'create'; fieldErrors = {}; formError = ''; }}
@@ -205,8 +206,7 @@
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={mode === 'join'}
+          aria-pressed={mode === 'join'}
           class="btn"
           class:btn-primary={mode === 'join'}
           onclick={() => { mode = 'join'; fieldErrors = {}; formError = ''; }}

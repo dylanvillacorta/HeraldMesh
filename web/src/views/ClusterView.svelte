@@ -28,8 +28,9 @@
   let loading = $state(true);
   let loadError = $state('');
   let feedback = $state('');
-  let refreshing = $state(false);
+  let manualRefreshing = $state(false);
   let nowMs = $state(Date.now());
+  let clusterSeq = 0;
 
   // Configuración de historial (no se sobreescribe mientras el usuario edita)
   let historyDaysInput = $state('30');
@@ -81,14 +82,16 @@
     CLUSTER_STATE[cluster?.state] ?? { label: cluster?.state ?? '—', tone: 'neutral' }
   );
 
-  async function loadCluster({ silent = false } = {}) {
-    if (silent) {
-      refreshing = true;
-    } else {
+  async function loadCluster({ silent = false, manual = false } = {}) {
+    const seq = ++clusterSeq;
+    if (manual) {
+      manualRefreshing = true;
+    } else if (!silent) {
       loadError = '';
     }
     try {
       const data = await api.get('/api/cluster');
+      if (seq !== clusterSeq) return;
       cluster = data;
       if (!historyDirty && data?.settings?.history_days !== undefined) {
         historyDaysInput = String(data.settings.history_days);
@@ -96,12 +99,15 @@
       nowMs = Date.now();
       loadError = '';
     } catch (err) {
+      if (seq !== clusterSeq) return;
       if (!silent) {
         loadError = err instanceof ApiError ? err.message : 'No se pudo cargar el estado del clúster.';
       }
     } finally {
-      loading = false;
-      refreshing = false;
+      if (seq === clusterSeq) {
+        loading = false;
+        manualRefreshing = false;
+      }
     }
   }
 
@@ -357,13 +363,13 @@
           Volver a unirse
         </button>
       {/if}
-      <button type="button" class="btn btn-primary" onclick={openInviteModal}>
+      <button type="button" class="btn" class:btn-primary={!showPrimaryRejoin} onclick={openInviteModal}>
         <Icon name="plus" size={16} />
         <span>Agregar nodo</span>
       </button>
-      <button type="button" class="btn btn-sm" disabled={refreshing} onclick={() => loadCluster({ silent: true })}>
+      <button type="button" class="btn btn-sm" disabled={manualRefreshing} onclick={() => loadCluster({ silent: true, manual: true })}>
         <Icon name="refresh" size={15} />
-        <span>{refreshing ? 'Actualizando…' : 'Actualizar'}</span>
+        <span>{manualRefreshing ? 'Actualizando…' : 'Actualizar'}</span>
       </button>
     </div>
   </div>
@@ -389,7 +395,7 @@
     <!-- Avisos -->
     {#if cluster.warnings && cluster.warnings.length > 0}
       <section class="stack-sm" aria-label="Avisos del clúster">
-        {#each cluster.warnings as w, idx (`${w.code}-${w.node_id ?? idx}`)}
+        {#each cluster.warnings as w, idx (`${w.code}-${w.node_id ?? ''}-${idx}`)}
           <div class={`alert ${w.severity === 'critical' ? 'alert-error' : 'alert-warn'}`} role="alert">
             <Icon name={w.severity === 'critical' ? 'error' : 'warn'} size={16} />
             <div class="alert-body">
@@ -503,10 +509,12 @@
                   {/if}
                 </td>
                 <td data-label="Estado">
-                  <StatusBadge label={nMeta.label} tone={nMeta.tone} />
-                  {#if node.last_error}
-                    <p class="small field-error wrap-anywhere mt-xs">{node.last_error}</p>
-                  {/if}
+                  <div>
+                    <StatusBadge label={nMeta.label} tone={nMeta.tone} />
+                    {#if node.last_error}
+                      <p class="small field-error wrap-anywhere mt-xs">{node.last_error}</p>
+                    {/if}
+                  </div>
                 </td>
                 <td data-label="Último contacto">
                   {#if node.self}
@@ -649,6 +657,7 @@
               bind:value={historyDaysInput}
               oninput={() => { historyDirty = true; historyError = ''; }}
               aria-invalid={Boolean(historyError)}
+              aria-describedby={historyError ? 'history-days-err' : undefined}
             />
           </div>
           <button type="submit" class="btn btn-primary" disabled={historySaving}>
@@ -656,7 +665,7 @@
           </button>
         </form>
         {#if historyError}
-          <p class="field-error" role="alert">{historyError}</p>
+          <p id="history-days-err" class="field-error" role="alert">{historyError}</p>
         {/if}
       </section>
 
@@ -739,8 +748,9 @@
           placeholder="n2"
           bind:value={invNodeId}
           aria-invalid={Boolean(invErrors.id)}
+          aria-describedby="inv-node-id-help"
         />
-        <p class={invErrors.id ? 'field-error' : 'field-hint'}>
+        <p id="inv-node-id-help" class={invErrors.id ? 'field-error' : 'field-hint'}>
           {invErrors.id || 'De 1 a 32 caracteres: minúsculas, números y guiones.'}
         </p>
       </div>
@@ -753,8 +763,9 @@
           placeholder="https://n2.tudominio.com"
           bind:value={invUrl}
           aria-invalid={Boolean(invErrors.url)}
+          aria-describedby="inv-url-help"
         />
-        <p class={invErrors.url ? 'field-error' : 'field-hint'}>
+        <p id="inv-url-help" class={invErrors.url ? 'field-error' : 'field-hint'}>
           {invErrors.url || 'Usa https:// (o http:// solo en red local). Sin ruta ni parámetros.'}
         </p>
       </div>
@@ -796,8 +807,9 @@
         placeholder="https://n1.tudominio.com"
         bind:value={editUrl}
         aria-invalid={Boolean(editUrlError)}
+        aria-describedby="edit-node-url-help"
       />
-      <p class={editUrlError ? 'field-error' : 'field-hint'}>
+      <p id="edit-node-url-help" class={editUrlError ? 'field-error' : 'field-hint'}>
         {editUrlError || 'Usa https:// (o http:// solo hacia localhost, IP privada o un nombre sin puntos).'}
       </p>
     </div>
@@ -832,9 +844,10 @@
         placeholder="hm1_…"
         bind:value={rejoinInvite}
         aria-invalid={Boolean(rejoinError)}
+        aria-describedby={rejoinError ? 'rejoin-code-err' : undefined}
       ></textarea>
       {#if rejoinError}
-        <p class="field-error" role="alert">{rejoinError}</p>
+        <p id="rejoin-code-err" class="field-error" role="alert">{rejoinError}</p>
       {/if}
     </div>
   </form>

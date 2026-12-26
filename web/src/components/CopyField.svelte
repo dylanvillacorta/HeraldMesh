@@ -17,6 +17,12 @@
   let statusMessage = $state('');
   let statusKind = $state('ok');
 
+  $effect(() => {
+    void value;
+    statusMessage = '';
+    statusKind = 'ok';
+  });
+
   async function handleCopy() {
     const result = await copyText(value, textEl ?? null);
     statusMessage = result.message;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  normalizeSetupCode,
   validateCategory,
   validateClientName,
   validateDestination,
@@ -16,6 +17,8 @@ import {
 test('validation: código inicial, contraseña y nombre de nodo', () => {
   assert.equal(validateSetupCode('ABCD-EFGH'), null);
   assert.equal(validateSetupCode('abcdefgh'), null);
+  assert.equal(normalizeSetupCode('abcdefgh'), 'ABCD-EFGH');
+  assert.equal(normalizeSetupCode(' abcd-efgh '), 'ABCD-EFGH');
   assert.ok(validateSetupCode('123'));
 
   assert.equal(validatePassword('123456789012'), null);
@@ -95,4 +98,23 @@ test('validation: destinos Telegram y Email', () => {
     false
   );
   assert.ok(emailNoneErr['config.security']);
+
+  const emailEditNoneWithSavedPassErr = validateDestination(
+    {
+      name: 'SMTP',
+      type: 'email',
+      config: {
+        host: 'smtp.ejemplo.com',
+        port: 25,
+        security: 'none',
+        username: '',
+        from: 'a@ejemplo.com',
+        to: ['b@ejemplo.com'],
+      },
+      secrets: { password: '' },
+    },
+    true,
+    { hasExistingPassword: true }
+  );
+  assert.ok(emailEditNoneWithSavedPassErr['config.security']);
 });

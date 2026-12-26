@@ -296,7 +296,7 @@
         <article class="panel panel-pad stack-sm">
           <div class="spread-row">
             <div class="cluster-row">
-              <h2 class={isDefault ? '' : 'mono'}>{label}</h2>
+              <h2 class={isDefault ? 'wrap-anywhere' : 'mono wrap-anywhere'}>{label}</h2>
               {#if isDefault}
                 <StatusBadge label="Sin categoría" tone="neutral" />
               {/if}
@@ -395,7 +395,7 @@
               onchange={() => toggleDest(dest.id)}
             />
             <span>
-              <strong>{dest.name}</strong>
+              <strong class="wrap-anywhere">{dest.name}</strong>
               <span class="small muted"> · {DESTINATION_TYPES[dest.type] ?? dest.type}</span>
               {#if !dest.enabled}
                 <span class="small muted"> · deshabilitado</span>

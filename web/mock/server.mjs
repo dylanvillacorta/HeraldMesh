@@ -22,6 +22,26 @@ const MIME_TYPES = {
 
 const NODE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+
+function isLocalOrPrivateHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1') return true;
+  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true;
+  if (!host.includes('.') && !host.includes(':')) return true;
+
+  const ipv4 = host.match(IPV4_RE);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 127 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
 
 function isoOffset(msOffset) {
   return new Date(Date.now() + msOffset).toISOString();
@@ -593,10 +613,47 @@ function validateUrl(url) {
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
     if (parsed.pathname && parsed.pathname !== '/') return false;
+    if (parsed.protocol === 'http:' && !isLocalOrPrivateHost(parsed.hostname)) return false;
     return true;
   } catch {
     return false;
   }
+}
+
+function validateDestinationConfig(type, config, secrets, existingHasPassword = false) {
+  if (type === 'telegram') {
+    const chatId = String(config?.chat_id ?? '').trim();
+    if (!chatId) {
+      return { field: 'config.chat_id', message: 'El ID del chat o canal es obligatorio.' };
+    }
+    return null;
+  }
+  const host = String(config?.host ?? '').trim();
+  if (!host) {
+    return { field: 'config.host', message: 'El servidor SMTP es obligatorio.' };
+  }
+  const port = Number(config?.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { field: 'config.port', message: 'El puerto debe estar entre 1 y 65535.' };
+  }
+  const security = config?.security;
+  if (!['tls', 'starttls', 'none'].includes(security)) {
+    return { field: 'config.security', message: 'Tipo de cifrado inválido.' };
+  }
+  const username = String(config?.username ?? '').trim();
+  const hasPassword = Boolean(secrets?.password) || existingHasPassword;
+  if (security === 'none' && (username || hasPassword) && host.toLowerCase() !== 'localhost' && host !== '127.0.0.1') {
+    return { field: 'config.security', message: 'No se permiten credenciales sin cifrado fuera de localhost.' };
+  }
+  const from = String(config?.from ?? '').trim();
+  if (!EMAIL_RE.test(from)) {
+    return { field: 'config.from', message: 'Remitente inválido.' };
+  }
+  const toList = Array.isArray(config?.to) ? config.to : [];
+  if (toList.length === 0 || toList.length > 20 || toList.some((addr) => !EMAIL_RE.test(String(addr)))) {
+    return { field: 'config.to', message: 'Indica entre 1 y 20 destinatarios válidos.' };
+  }
+  return null;
 }
 
 export function createMockServer(options = {}) {
@@ -894,9 +951,15 @@ export function createMockServer(options = {}) {
       const body = await readJson(req).catch(() => null);
       if (!body) return sendError(res, 400, 'invalid_json', 'JSON inválido.');
       const name = String(body.name ?? '').trim();
-      if (!name) return sendError(res, 422, 'validation', 'Escribe un nombre.', 'name');
+      if (!name || name.length > 80) {
+        return sendError(res, 422, 'validation', 'El nombre debe tener entre 1 y 80 caracteres.', 'name');
+      }
       if (body.type !== 'telegram' && body.type !== 'email') {
         return sendError(res, 422, 'validation', 'Tipo de destino inválido.', 'type');
+      }
+      const cfgErr = validateDestinationConfig(body.type, body.config, body.secrets, false);
+      if (cfgErr) {
+        return sendError(res, 422, 'validation', cfgErr.message, cfgErr.field);
       }
       if (body.type === 'telegram') {
         const botToken = String(body.secrets?.bot_token ?? '').trim();
@@ -917,9 +980,6 @@ export function createMockServer(options = {}) {
         return sendJson(res, 201, dest);
       }
       const from = String(body.config?.from ?? '').trim();
-      if (!EMAIL_RE.test(from)) {
-        return sendError(res, 422, 'validation', 'Remitente inválido.', 'config.from');
-      }
       const dest = {
         id: `ds_${randomHex(8)}`,
         name,
@@ -972,9 +1032,22 @@ export function createMockServer(options = {}) {
       if (method === 'PATCH') {
         const body = await readJson(req).catch(() => null);
         if (!body) return sendError(res, 400, 'invalid_json', 'JSON inválido.');
-        if (body.name !== undefined) dest.name = String(body.name).trim();
+        if (body.name !== undefined) {
+          const name = String(body.name).trim();
+          if (!name || name.length > 80) {
+            return sendError(res, 422, 'validation', 'El nombre debe tener entre 1 y 80 caracteres.', 'name');
+          }
+          dest.name = name;
+        }
+        if (body.config !== undefined) {
+          const existingHasPass = dest.type === 'email' && Boolean(dest.secrets?.password?.set);
+          const cfgErr = validateDestinationConfig(dest.type, body.config, body.secrets, existingHasPass);
+          if (cfgErr) {
+            return sendError(res, 422, 'validation', cfgErr.message, cfgErr.field);
+          }
+          dest.config = body.config;
+        }
         if (body.enabled !== undefined) dest.enabled = Boolean(body.enabled);
-        if (body.config !== undefined) dest.config = body.config;
         if (body.secrets) {
           if (dest.type === 'telegram' && body.secrets.bot_token) {
             dest.secrets.bot_token = { set: true, hint: String(body.secrets.bot_token).slice(-4) };
@@ -1003,11 +1076,21 @@ export function createMockServer(options = {}) {
       const body = await readJson(req).catch(() => null);
       if (!body) return sendError(res, 400, 'invalid_json', 'JSON inválido.');
       const tokenId = String(body.token_id ?? '');
+      const tokenExists = state.clients.some((c) => c.tokens.some((t) => t.id === tokenId));
+      if (!tokenExists) {
+        return sendError(res, 404, 'not_found', 'Token no encontrado.', 'token_id');
+      }
       const category = String(body.category ?? '');
       if (category !== category.trim() || category.length > 64) {
         return sendError(res, 422, 'validation', 'Categoría inválida.', 'category');
       }
-      const destIds = Array.isArray(body.destination_ids) ? body.destination_ids : [];
+      const rawDestIds = Array.isArray(body.destination_ids) ? body.destination_ids : [];
+      const destIds = Array.from(new Set(rawDestIds));
+      for (const destId of destIds) {
+        if (!state.destinations.some((d) => d.id === destId)) {
+          return sendError(res, 404, 'not_found', `Destino ${destId} no encontrado.`, 'destination_ids');
+        }
+      }
       state.routes = state.routes.filter(
         (r) => !(r.token_id === tokenId && r.category === category)
       );
@@ -1143,7 +1226,12 @@ export function createMockServer(options = {}) {
             state.warnings = state.warnings.filter((w) => w.code !== 'no_public_url');
           }
         }
-        if (body.enabled !== undefined) node.enabled = Boolean(body.enabled);
+        if (body.enabled !== undefined) {
+          node.enabled = Boolean(body.enabled);
+          if (node.self && state.state !== 'removed') {
+            state.state = node.enabled ? 'ok' : 'disabled';
+          }
+        }
         return sendJson(res, 200, node);
       }
       if (method === 'DELETE') {
@@ -1237,7 +1325,7 @@ export function createMockServer(options = {}) {
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
     try {
-      if (urlObj.pathname.startsWith('/api/')) {
+      if (urlObj.pathname === '/api' || urlObj.pathname.startsWith('/api/')) {
         await handleApi(req, res, urlObj);
       } else {
         serveStatic(req, res, urlObj);

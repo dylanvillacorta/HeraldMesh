@@ -10,7 +10,11 @@ async function start(options = {}) {
   return {
     baseUrl,
     state,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(resolve);
+      }),
   };
 }
 
@@ -136,6 +140,147 @@ test('mock: cumple contratos de clientes, destinos, rutas, mensajes y clúster',
     });
     assert.equal(settingsRes.status, 200);
     assert.equal((await settingsRes.json()).history_days, 45);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('mock: valida N2, destinos, rutas, /api y estado deshabilitado propio', async () => {
+  const srv = await start({ unconfigured: false });
+  try {
+    const loginRes = await fetch(`${srv.baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        username: srv.state.admin.username,
+        password: srv.state.admin.password,
+      }),
+    });
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+    const authHeaders = { cookie, 'content-type': 'application/json' };
+
+    // /api sin barra final debe responder 404 JSON
+    const bareApi = await fetch(`${srv.baseUrl}/api`, { headers: authHeaders });
+    assert.equal(bareApi.status, 404);
+    assert.equal((await bareApi.json()).error.code, 'not_found');
+
+    // N2: rechazar http:// hacia dominio público
+    const badHttpNode = await fetch(`${srv.baseUrl}/api/cluster/nodes`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id: 'n9', url: 'http://n9.ejemplo.com', rejoin: false }),
+    });
+    assert.equal(badHttpNode.status, 422);
+    assert.equal((await badHttpNode.json()).error.field, 'url');
+
+    // Destino Telegram con chat_id vacío o nombre > 80
+    const badTg = await fetch(`${srv.baseUrl}/api/destinations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'TG',
+        type: 'telegram',
+        config: { chat_id: '' },
+        secrets: { bot_token: '123:abc' },
+      }),
+    });
+    assert.equal(badTg.status, 422);
+    assert.equal((await badTg.json()).error.field, 'config.chat_id');
+
+    const longNameDest = await fetch(`${srv.baseUrl}/api/destinations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'a'.repeat(81),
+        type: 'telegram',
+        config: { chat_id: '@canal' },
+        secrets: { bot_token: '123:abc' },
+      }),
+    });
+    assert.equal(longNameDest.status, 422);
+    assert.equal((await longNameDest.json()).error.field, 'name');
+
+    // Destino email con puerto inválido y sin cifrado con credenciales fuera de localhost
+    const badEmailPort = await fetch(`${srv.baseUrl}/api/destinations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Mail',
+        type: 'email',
+        config: {
+          host: 'smtp.ejemplo.com',
+          port: 70000,
+          security: 'starttls',
+          username: '',
+          from: 'a@ejemplo.com',
+          from_name: '',
+          to: ['b@ejemplo.com'],
+        },
+        secrets: {},
+      }),
+    });
+    assert.equal(badEmailPort.status, 422);
+    assert.equal((await badEmailPort.json()).error.field, 'config.port');
+
+    const badEmailNone = await fetch(`${srv.baseUrl}/api/destinations`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Mail',
+        type: 'email',
+        config: {
+          host: 'smtp.ejemplo.com',
+          port: 25,
+          security: 'none',
+          username: 'user',
+          from: 'a@ejemplo.com',
+          from_name: '',
+          to: ['b@ejemplo.com'],
+        },
+        secrets: { password: 'secret' },
+      }),
+    });
+    assert.equal(badEmailNone.status, 422);
+    assert.equal((await badEmailNone.json()).error.field, 'config.security');
+
+    // PATCH destino con nombre vacío
+    const patchEmptyName = await fetch(`${srv.baseUrl}/api/destinations/ds_01telegram000001`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ name: '   ' }),
+    });
+    assert.equal(patchEmptyName.status, 422);
+    assert.equal((await patchEmptyName.json()).error.field, 'name');
+
+    // PUT /api/routes con token/destino inexistente y duplicados
+    const badRouteToken = await fetch(`${srv.baseUrl}/api/routes`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ token_id: 'tk_nope', category: '', destination_ids: ['ds_01telegram000001'] }),
+    });
+    assert.equal(badRouteToken.status, 404);
+
+    const dupRoute = await fetch(`${srv.baseUrl}/api/routes`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        token_id: 'tk_01prod0000000001',
+        category: 'dup-test',
+        destination_ids: ['ds_01telegram000001', 'ds_01telegram000001'],
+      }),
+    });
+    assert.equal(dupRoute.status, 200);
+    assert.equal((await dupRoute.json()).routes.length, 1);
+
+    // Deshabilitar nodo propio refleja state = disabled
+    const disableSelf = await fetch(`${srv.baseUrl}/api/cluster/nodes/n1`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(disableSelf.status, 200);
+    const clusterAfter = await (await fetch(`${srv.baseUrl}/api/cluster`, { headers: authHeaders })).json();
+    assert.equal(clusterAfter.state, 'disabled');
   } finally {
     await srv.close();
   }

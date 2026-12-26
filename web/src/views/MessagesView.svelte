@@ -27,13 +27,18 @@
   let filterClientId = $state('');
   let filterDestinationId = $state('');
   let filterCategory = $state('');
+  let appliedCategory = $state('');
 
   let loading = $state(true);
   let loadingMore = $state(false);
   let loadError = $state('');
   let lastUpdated = $state(null);
   let nowMs = $state(Date.now());
-  let refreshing = $state(false);
+  let manualRefreshing = $state(false);
+
+  // Secuenciador para descartar respuestas obsoletas si cambian los filtros o el detalle abierto.
+  let listSeq = 0;
+  let detailSeq = 0;
 
   // Detalle abierto
   let detailId = $state(null);
@@ -44,7 +49,7 @@
   let retryFeedback = $state('');
 
   let hasFilters = $derived(
-    Boolean(filterStatus || filterClientId || filterDestinationId || filterCategory.trim())
+    Boolean(filterStatus || filterClientId || filterDestinationId || appliedCategory || filterCategory.trim())
   );
 
   let canRetryDetail = $derived(
@@ -56,7 +61,7 @@
     if (filterStatus) params.set('status', filterStatus);
     if (filterClientId) params.set('client_id', filterClientId);
     if (filterDestinationId) params.set('destination_id', filterDestinationId);
-    if (filterCategory.trim()) params.set('category', filterCategory.trim());
+    if (appliedCategory) params.set('category', appliedCategory);
     if (before) params.set('before', before);
     params.set('limit', '50');
     return params.toString();
@@ -75,41 +80,49 @@
     }
   }
 
-  async function loadMessages({ silent = false } = {}) {
-    if (silent) {
-      refreshing = true;
-    } else {
+  async function loadMessages({ silent = false, manual = false } = {}) {
+    const seq = ++listSeq;
+    if (manual) {
+      manualRefreshing = true;
+    } else if (!silent) {
       loading = true;
       loadError = '';
     }
     try {
       const data = await api.get(`/api/messages?${buildQuery()}`);
+      if (seq !== listSeq) return;
       messages = data.messages ?? [];
       nextCursor = data.next ?? null;
       lastUpdated = new Date().toISOString();
       nowMs = Date.now();
       loadError = '';
     } catch (err) {
+      if (seq !== listSeq) return;
       if (!silent) {
         loadError = err instanceof ApiError ? err.message : 'No se pudo cargar el historial de mensajes.';
       }
     } finally {
-      loading = false;
-      refreshing = false;
+      if (seq === listSeq) {
+        loading = false;
+        manualRefreshing = false;
+      }
     }
   }
 
   async function loadMore() {
     if (!nextCursor || loadingMore) return;
+    const seq = listSeq;
     loadingMore = true;
     try {
       const data = await api.get(`/api/messages?${buildQuery(nextCursor)}`);
+      if (seq !== listSeq) return;
       const seen = new Set(messages.map((m) => m.id));
       const added = (data.messages ?? []).filter((m) => !seen.has(m.id));
       messages = [...messages, ...added];
       nextCursor = data.next ?? null;
       nowMs = Date.now();
     } catch (err) {
+      if (seq !== listSeq) return;
       loadError = err instanceof ApiError ? err.message : 'No se pudieron cargar más mensajes.';
     } finally {
       loadingMore = false;
@@ -117,30 +130,41 @@
   }
 
   async function openDetail(id) {
+    const seq = ++detailSeq;
     detailId = id;
     detailLoading = true;
     detailError = '';
     retryFeedback = '';
     try {
-      detailData = await api.get(`/api/messages/${encodeURIComponent(id)}`);
+      const data = await api.get(`/api/messages/${encodeURIComponent(id)}`);
+      if (seq !== detailSeq || detailId !== id) return;
+      detailData = data;
     } catch (err) {
+      if (seq !== detailSeq || detailId !== id) return;
       detailError = err instanceof ApiError ? err.message : 'No se pudo cargar el detalle del mensaje.';
       detailData = null;
     } finally {
-      detailLoading = false;
+      if (seq === detailSeq) {
+        detailLoading = false;
+      }
     }
   }
 
   async function refreshDetailSilent() {
     if (!detailId) return;
+    const targetId = detailId;
+    const seq = detailSeq;
     try {
-      detailData = await api.get(`/api/messages/${encodeURIComponent(detailId)}`);
+      const data = await api.get(`/api/messages/${encodeURIComponent(targetId)}`);
+      if (seq !== detailSeq || detailId !== targetId) return;
+      detailData = data;
     } catch {
       // Mantener el detalle actual en pantalla durante el refresco automático.
     }
   }
 
   function closeDetail() {
+    detailSeq += 1;
     detailId = null;
     detailData = null;
     detailError = '';
@@ -149,14 +173,22 @@
 
   async function retryMessage() {
     if (!detailData || retrying) return;
+    const targetId = detailData.id;
     retrying = true;
     detailError = '';
     retryFeedback = '';
     try {
-      const updated = await api.post(`/api/messages/${encodeURIComponent(detailData.id)}/retry`);
-      detailData = { ...detailData, ...updated, message: detailData.message };
-      retryFeedback = 'Reintento encolado. Los destinos fallidos se volverán a intentar.';
-      await loadMessages({ silent: true });
+      const updated = await api.post(`/api/messages/${encodeURIComponent(targetId)}/retry`);
+      if (detailId === targetId) {
+        detailData = { ...detailData, ...updated, message: detailData.message };
+        retryFeedback = 'Reintento encolado. Los destinos fallidos se volverán a intentar.';
+      }
+      // Actualizar la fila en memoria para no perder páginas adicionales ya cargadas.
+      if (messages.length > 50) {
+        messages = messages.map((m) => (m.id === targetId ? { ...m, ...updated } : m));
+      } else {
+        await loadMessages({ silent: true });
+      }
     } catch (err) {
       detailError = err instanceof ApiError ? err.message : 'No se pudo reintentar el envío.';
     } finally {
@@ -169,11 +201,13 @@
     filterClientId = '';
     filterDestinationId = '';
     filterCategory = '';
+    appliedCategory = '';
     loadMessages();
   }
 
   function handleFilterSubmit(event) {
     event.preventDefault();
+    appliedCategory = filterCategory.trim();
     loadMessages();
   }
 
@@ -210,9 +244,9 @@
       </p>
     </div>
     <div class="section-actions">
-      <button type="button" class="btn btn-sm" disabled={refreshing} onclick={() => loadMessages({ silent: true })}>
+      <button type="button" class="btn btn-sm" disabled={manualRefreshing} onclick={() => loadMessages({ silent: true, manual: true })}>
         <Icon name="refresh" size={15} />
-        <span>{refreshing ? 'Actualizando…' : 'Actualizar'}</span>
+        <span>{manualRefreshing ? 'Actualizando…' : 'Actualizar'}</span>
       </button>
     </div>
   </div>
@@ -325,15 +359,15 @@
                 <td data-label="Cliente" class="wrap-cell">
                   <span>{msg.client_name}</span>
                 </td>
-                <td data-label="Categoría">
+                <td data-label="Categoría" class="wrap-cell">
                   {#if msg.category}
-                    <code class="mono">{msg.category}</code>
+                    <code class="mono wrap-anywhere">{msg.category}</code>
                   {:else}
                     <span class="muted small">Por defecto</span>
                   {/if}
                 </td>
                 <td data-label="Destinos" class="tabular">
-                  {sentCount}/{(msg.deliveries ?? []).length}{#if failedCount > 0} · <span class="err-count">{failedCount} fallido{failedCount === 1 ? '' : 's'}</span>{/if}
+                  <span>{sentCount}/{(msg.deliveries ?? []).length}{#if failedCount > 0}{' · '}<span class="err-count">{failedCount} fallido{failedCount === 1 ? '' : 's'}</span>{/if}</span>
                 </td>
                 <td data-label="Fecha">
                   <RelativeTime iso={msg.created_at} {nowMs} />
@@ -381,7 +415,7 @@
 
       <div class="spread-row">
         <StatusBadge label={meta.label} tone={meta.tone} />
-        <span class="small muted">
+        <span class="small muted wrap-anywhere">
           ID: <code class="mono">{detailData.id}</code>
         </span>
       </div>
@@ -398,7 +432,7 @@
         </div>
         <div>
           <dt>Categoría</dt>
-          <dd>{detailData.category ? detailData.category : 'Por defecto'}</dd>
+          <dd class="wrap-anywhere">{detailData.category ? detailData.category : 'Por defecto'}</dd>
         </div>
         <div>
           <dt>Dueño actual</dt>
@@ -487,6 +521,12 @@
   .msg-title-cell {
     max-width: 280px;
     font-weight: 550;
+  }
+
+  @media (max-width: 780px) {
+    .msg-title-cell {
+      max-width: none;
+    }
   }
 
   .err-count {

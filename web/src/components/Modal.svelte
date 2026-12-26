@@ -18,7 +18,7 @@
   let dialogEl = $state();
   /** @type {HTMLElement | null} */
   let previousFocus = null;
-  let titleId = $derived(`dlg-title-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`);
+  const titleId = $props.id();
 
   $effect(() => {
     const el = dialogEl;
