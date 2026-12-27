@@ -1,0 +1,132 @@
+name: heraldmesh-lab
+
+services:
+  init-perms:
+    image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
+    user: "0:0"
+    command: ["sh", "-c", "chown -R 65532:65532 /data-n1 /data-n2 /data-n3"]
+    volumes:
+      - data-n1:/data-n1
+      - data-n2:/data-n2
+      - data-n3:/data-n3
+    labels:
+      heraldmesh: "true"
+
+  canales:
+    build:
+      context: ../..
+      dockerfile: test/fakes/Dockerfile
+    ports:
+      - "127.0.0.1:18090:8090"
+    volumes:
+      - certs:/certs
+    networks:
+      lab:
+        aliases:
+          - api.telegram.org
+          - smtp.lab
+          - canales
+    labels:
+      heraldmesh: "true"
+
+  n1:
+    image: ${HERALDMESH_IMAGE:-heraldmesh:dev}
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+      canales:
+        condition: service_started
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt
+    ports:
+      - "127.0.0.1:18081:8081"
+    volumes:
+      - data-n1:/data
+      - certs:/certs:ro
+    networks:
+      - lab
+    labels:
+      heraldmesh: "true"
+
+  n2:
+    image: ${HERALDMESH_IMAGE:-heraldmesh:dev}
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+      canales:
+        condition: service_started
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt
+    ports:
+      - "127.0.0.1:18082:8081"
+    volumes:
+      - data-n2:/data
+      - certs:/certs:ro
+    networks:
+      - lab
+    labels:
+      heraldmesh: "true"
+
+  n3:
+    image: ${HERALDMESH_IMAGE:-heraldmesh:dev}
+    depends_on:
+      init-perms:
+        condition: service_completed_successfully
+      canales:
+        condition: service_started
+    environment:
+      SSL_CERT_FILE: /certs/ca.crt
+    ports:
+      - "127.0.0.1:18083:8081"
+    volumes:
+      - data-n3:/data
+      - certs:/certs:ro
+    networks:
+      - lab
+    labels:
+      heraldmesh: "true"
+
+  worker:
+    image: node:24.24.0-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+    depends_on:
+      - n1
+      - n2
+    command:
+      - node
+      - /runner/runner.mjs
+      - --worker
+      - /worker/src/index.js
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18080"
+      - --nodes
+      - '{"n1":"http://n1:8080","n2":"http://n2:8080"}'
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - ../../test/worker-runner:/runner:ro
+      - ../../deploy/worker:/worker:ro
+    networks:
+      - lab
+    labels:
+      heraldmesh: "true"
+
+networks:
+  lab:
+    labels:
+      heraldmesh: "true"
+
+volumes:
+  certs:
+    labels:
+      heraldmesh: "true"
+  data-n1:
+    labels:
+      heraldmesh: "true"
+  data-n2:
+    labels:
+      heraldmesh: "true"
+  data-n3:
+    labels:
+      heraldmesh: "true"

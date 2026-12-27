@@ -1,0 +1,53 @@
+services:
+  heraldmesh:
+    image: ghcr.io/dylanvillacorta/heraldmesh:v0.0.1
+    ports:
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - data:/data
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Es un techo, no una reserva: en reposo usa mucho menos.
+    mem_limit: 384m
+    # Lo que el sistema guarda de una conexión sin leer también cuenta en mem_limit. Empieza en 32 KB, no
+    # en 128, y crece solo en las que de verdad transfieren (C10), hasta 256 KB: quien se conecta es
+    # cloudflared, que está al lado, y con más bastarían unos cientos de conexiones para llenar la memoria.
+    sysctls:
+      net.ipv4.tcp_rmem: 4096 32768 262144
+    # S9: sin tope, el registro de Docker crece hasta llenar el disco.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    # L12: el apagado ordenado cabe en 25 segundos; se deja margen de 5 segundos.
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    command: tunnel --config /etc/cloudflared/config.yml run
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    depends_on:
+      heraldmesh:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  data:

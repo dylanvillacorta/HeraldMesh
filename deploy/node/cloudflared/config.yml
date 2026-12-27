@@ -1,0 +1,10 @@
+# Reemplaza estos valores antes de arrancar:
+# - ID_DEL_TUNNEL_N1: UUID que devuelve `cloudflared tunnel create`.
+# - n1.tudominio.com: subdominio público asignado a este nodo.
+tunnel: ID_DEL_TUNNEL_N1
+credentials-file: /etc/cloudflared/credentials.json
+ingress:
+  - hostname: n1.tudominio.com
+    path: ^/(notify|sync|health)$
+    service: http://heraldmesh:8080
+  - service: http_status:404
