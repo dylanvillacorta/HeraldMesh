@@ -145,7 +145,7 @@ Los clientes de `/notify` y los nodos al usar `/sync` no son navegadores. En el 
 
 ### 4.1 Llevar el paquete de despliegue a cada servidor
 
-El paquete está en el GitHub Release, y el repositorio es privado. Descárgalo **en tu equipo** y cópialo:
+El paquete está en el GitHub Release. Descárgalo **en tu equipo** y cópialo:
 
 ```bash
 gh release download v0.0.1 --repo dylanvillacorta/heraldmesh --pattern "*despliegue.zip" --pattern SHA256SUMS

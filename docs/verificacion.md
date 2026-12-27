@@ -81,7 +81,7 @@ Hace en el equipo lo mismo que los cuatro trabajos del CI, para poder publicar a
 
 | Paso | Contenido |
 | :--- | :--- |
-| Go | `gofmt -l .`, `go vet ./...` y `go test -race ./...` en un contenedor `golang:1.27.5` |
+| Go | `gofmt -l .`, `go vet ./...` y `go test -race ./...` en un contenedor `golang:1.27.5`; y, sin `-race`, `go test -run TestFlood ./internal/app`, con el cuerpo de 16 MB completo |
 | Panel | `npm ci`, `npm test` y `npm run build` en `web/` |
 | Worker | `node --test` en `deploy/worker/` y en `test/worker-runner/` |
 | Aceptación | Construye `heraldmesh:dev` y ejecuta `go run ./test/acceptance` |
