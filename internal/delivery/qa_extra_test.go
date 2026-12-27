@@ -104,11 +104,19 @@ func (p *spyPeers) SendMsgState(ctx context.Context, target string, req MsgState
 func TestQA_9_LeaseUpdatesOwnerAndHandoffRecordsCopyPeer_L4(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fix := makeFixture([]string{"n1", "n2", "n3"})
+		blockSend := make(chan struct{})
 		eng := New(Options{
 			SelfNodeID: "n2",
 			State:      fix.state,
 			Store:      newMemStore(),
-			Sender:     newFakeSender(nil),
+			Sender: newFakeSender(func(ctx context.Context, req channel.Request) error {
+				select {
+				case <-blockSend:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}),
 		})
 		_ = eng.Start(context.Background())
 
@@ -132,6 +140,7 @@ func TestQA_9_LeaseUpdatesOwnerAndHandoffRecordsCopyPeer_L4(t *testing.T) {
 		}
 
 		// Cesión recibida de n3 a n2: quien cede (n3) queda registrado en copyPeers.
+		// El envío queda bloqueado para evitar que termine y se resuma (M14) antes de leer copyPeers.
 		id2 := model.MessageID(fix.tokenID, "l4-ho")
 		ho := base.Clone()
 		ho.ID = id2
@@ -142,9 +151,11 @@ func TestQA_9_LeaseUpdatesOwnerAndHandoffRecordsCopyPeer_L4(t *testing.T) {
 		if code != "" {
 			t.Fatalf("HandleMsgPut handoff failed: %s", code)
 		}
+		synctest.Wait()
 		eng.mu.Lock()
 		hasN3 := eng.msgs[id2].copyPeers["n3"]
 		eng.mu.Unlock()
+		close(blockSend)
 		if !hasN3 {
 			t.Fatal("quien cedió (n3) debe quedar registrado como copia")
 		}

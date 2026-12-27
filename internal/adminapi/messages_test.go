@@ -151,11 +151,22 @@ func TestListMessages(t *testing.T) {
 	n.setRoutes(tokenTwo, "", good)
 	n.setRoutes(tokenTwo, "lento", slow)
 
-	n.accept(tokenOne, "", "m1")
-	n.accept(tokenOne, "mal", "m2")
-	n.accept(tokenOne, "ñandú & co", "m3")
-	n.accept(tokenTwo, "", "m4")
-	n.accept(tokenTwo, "lento", "m5")
+	m1 := n.accept(tokenOne, "", "m1")
+	m2 := n.accept(tokenOne, "mal", "m2")
+	m3 := n.accept(tokenOne, "ñandú & co", "m3")
+	m4 := n.accept(tokenTwo, "", "m4")
+	m5 := n.accept(tokenTwo, "lento", "m5")
+	eventually(t, "mensajes con su primer intento completado", func() bool {
+		get := func(id string) object {
+			return n.do("GET", "/api/messages/"+id, nil).want(http.StatusOK).object()
+		}
+		m5Deliveries := objects(t, get(m5)["deliveries"])
+		return get(m1)["status"] == "sent" &&
+			get(m2)["status"] == "failed" &&
+			get(m3)["status"] == "partial" &&
+			get(m4)["status"] == "sent" &&
+			len(m5Deliveries) == 1 && m5Deliveries[0]["attempts"] == float64(1)
+	})
 
 	list := func(query url.Values) ([]string, any) {
 		t.Helper()
@@ -241,6 +252,9 @@ func TestRetryMessage_L13(t *testing.T) {
 	n.setRoutes(token, "", good, bad)
 	id := n.accept(token, "", "Copia")
 	path := "/api/messages/" + id
+	eventually(t, "el mensaje termina antes de cambiar el emisor", func() bool {
+		return n.do("GET", path, nil).want(http.StatusOK).object()["status"] == "partial"
+	})
 	n.clock.Advance(time.Hour)
 	n.sender.respond(nil)
 

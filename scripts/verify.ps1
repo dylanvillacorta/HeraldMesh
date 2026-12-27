@@ -191,6 +191,7 @@ if [ -n "$unformatted" ]; then
 fi
 go vet ./...
 go test -race ./...
+go test -count=1 -run TestFlood ./internal/app
 '@ -replace "`r`n", "`n"
     # Base64 evita que PowerShell 5.1 rompa comillas dobles y $ al invocar sh -c.
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($script))

@@ -35,6 +35,8 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race ./...
+      - name: go test TestFlood sin -race
+        run: go test -count=1 -run TestFlood ./internal/app
 
   panel:
     name: Panel
